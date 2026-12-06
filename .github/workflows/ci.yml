@@ -39,12 +39,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install fast-ipaddress-cext alongside pytricia and netaddr
-        env:
-          CFLAGS: "-O3 -Wall -Werror"
+      - name: Install PyPI SOTA competitors (pytricia, netaddr)
         run: |
           python -m pip install --upgrade pip setuptools wheel
           python -m pip install pytricia netaddr
-          python -m pip install --no-build-isolation .
+      - name: Install fast-ipaddress-cext with strict -O3 -Wall -Werror
+        env:
+          CFLAGS: "-O3 -Wall -Werror"
+        run: python -m pip install --no-build-isolation .
       - name: Run public head-to-head LPM SOTA benchmark (0 divergence asserted)
         run: python benchmarks/bench_lpm_vs_sota.py

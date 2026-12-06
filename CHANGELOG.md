@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1 - 2026-12-06
+
+- Isolated `-O3 -Wall -Werror` CI build flags strictly to `fast-ipaddress-cext` in `head-to-head-sota` job (upstream `pytricia 1.3.0` `patricia.c` triggers GCC `-Werror=array-bounds`), achieving 9/9 green CI jobs (`8` cross-platform matrix + `1` live public `pytricia`/`netaddr` SOTA benchmark).
+
 ## 1.2.0 - 2026-12-06
 
 - Added **`IPv4PrefixTable`** (`DIR-16-16` L2-cache-resident C99 Longest-Prefix-Match routing table) supporting dict/sequence construction, `IPv4PrefixTable.from_items()`, `table[ip]`, `ip in table`, `lookup()` / `get()` (`METH_FASTCALL`), `lookup_index()`, `batch_lookup()`, and `batch_lookup_indices()`.
