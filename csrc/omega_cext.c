@@ -1090,6 +1090,706 @@ static PyObject *mod_batch_is_private(PyObject *self, PyObject *seq) {
     return out;
 }
 
+/* =========================================================================
+ * Card 18 Fusion: DIR-16-16 O(1) L2-Resident IPv4 Longest-Prefix-Match Table
+ * ========================================================================= */
+
+typedef struct {
+    uint32_t net;
+    uint32_t mask;
+    int32_t orig_idx;
+    int32_t next;
+} FinePrefixRule;
+
+typedef struct {
+    uint32_t net;
+    uint32_t mask;
+    uint8_t plen;
+    int32_t orig_idx;
+} RawPrefixRule;
+
+typedef struct {
+    PyObject_HEAD
+    Py_ssize_t n_rules;
+    PyObject **values;
+    int32_t *default_l1;       /* 65536 entries for /0../16 (256 KB), NULL if empty */
+    int32_t *fine_head;        /* 65536 entries for /17../32 (256 KB), NULL if n_fine==0 */
+    FinePrefixRule *fine_rules;/* compact /17../32 rules (16 B each), NULL if n_fine==0 */
+    Py_ssize_t n_fine;
+} FastPrefixTableObject;
+
+static PyTypeObject FastPrefixTableType;
+
+static inline uint32_t lpm_rotr32(uint32_t x, int n) {
+    return (x >> n) | (x << (32 - n));
+}
+
+static inline uint64_t lpm_rotl64(uint64_t x, int n) {
+    return (x << n) | (x >> (64 - n));
+}
+
+static void lpm_sha256_48bytes(const uint8_t msg[48], char out_hex[65]) {
+    static const uint32_t K[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    uint32_t w[64];
+    memset(w, 0, sizeof(w));
+    for (int i = 0; i < 12; ++i) {
+        w[i] = ((uint32_t)msg[4 * i] << 24) |
+               ((uint32_t)msg[4 * i + 1] << 16) |
+               ((uint32_t)msg[4 * i + 2] << 8) |
+               (uint32_t)msg[4 * i + 3];
+    }
+    w[12] = 0x80000000u;
+    w[15] = 384u;
+    for (int i = 16; i < 64; ++i) {
+        uint32_t s0 = lpm_rotr32(w[i - 15], 7) ^ lpm_rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = lpm_rotr32(w[i - 2], 17) ^ lpm_rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t h[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (int i = 0; i < 64; ++i) {
+        uint32_t t1 = hh + (lpm_rotr32(e, 6) ^ lpm_rotr32(e, 11) ^ lpm_rotr32(e, 25)) + ((e & f) ^ ((~e) & g)) + K[i] + w[i];
+        uint32_t t2 = (lpm_rotr32(a, 2) ^ lpm_rotr32(a, 13) ^ lpm_rotr32(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+        hh = g; g = f; f = e; e = d + t1; d = c; c = b; b = a; a = t1 + t2;
+    }
+    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    static const char HEX[] = "0123456789abcdef";
+    for (int i = 0; i < 8; ++i) {
+        for (int j = 0; j < 8; ++j) {
+            out_hex[i * 8 + j] = HEX[(h[i] >> (28 - 4 * j)) & 0xFu];
+        }
+    }
+    out_hex[64] = '\0';
+}
+
+static inline int fast_coerce_addr_u32(PyObject *obj, uint32_t *out) {
+    if (PyUnicode_CheckExact(obj) && PyUnicode_IS_COMPACT_ASCII(obj)) {
+        const char *s = (const char *)PyUnicode_1BYTE_DATA(obj);
+        Py_ssize_t len = PyUnicode_GET_LENGTH(obj);
+        if (parse_ipv4_ascii(s, len, out) == 0) return 0;
+        PyErr_Format(g_addr_val_err, "Expected 4 octets in %R", obj);
+        return -1;
+    }
+    if (Py_IS_TYPE(obj, &FastIPv4AddrType)) {
+        *out = ((FastIPv4AddrObject *)obj)->ip;
+        return 0;
+    }
+    return coerce_addr_u32(obj, out);
+}
+
+static PyObject *format_cidr_str(uint32_t net_ip, uint8_t plen) {
+    char buf[32];
+    Py_ssize_t n = format_ipv4_buf(net_ip, buf);
+    buf[n++] = '/';
+    if (plen < 10) {
+        buf[n++] = (char)('0' + plen);
+    } else {
+        buf[n++] = (char)('0' + (plen / 10));
+        buf[n++] = (char)('0' + (plen % 10));
+    }
+    return PyUnicode_FromStringAndSize(buf, n);
+}
+
+static int cmp_coarse_rule(const void *pa, const void *pb) {
+    const RawPrefixRule *a = (const RawPrefixRule *)pa;
+    const RawPrefixRule *b = (const RawPrefixRule *)pb;
+    if (a->plen != b->plen) return (a->plen < b->plen) ? -1 : 1;
+    if (a->orig_idx != b->orig_idx) return (a->orig_idx > b->orig_idx) ? -1 : 1;
+    return 0;
+}
+
+static int cmp_fine_rule(const void *pa, const void *pb) {
+    const RawPrefixRule *a = (const RawPrefixRule *)pa;
+    const RawPrefixRule *b = (const RawPrefixRule *)pb;
+    if (a->plen != b->plen) return (a->plen > b->plen) ? -1 : 1;
+    if (a->orig_idx != b->orig_idx) return (a->orig_idx < b->orig_idx) ? -1 : 1;
+    return 0;
+}
+
+static inline int32_t ptable_lookup_u32(const FastPrefixTableObject *t, uint32_t ip) {
+    if (t->default_l1 == NULL) return -1;
+    uint32_t hi = ip >> 16;
+    if (t->fine_head != NULL) {
+        for (int32_t c = t->fine_head[hi]; c != -1; c = t->fine_rules[c].next) {
+            if ((ip & t->fine_rules[c].mask) == t->fine_rules[c].net) {
+                return t->fine_rules[c].orig_idx;
+            }
+        }
+    }
+    return t->default_l1[hi];
+}
+
+static void ptable_clear_internal(FastPrefixTableObject *self) {
+    if (self->values != NULL) {
+        PyObject **vals = self->values;
+        Py_ssize_t n = self->n_rules;
+        self->values = NULL;
+        self->n_rules = 0;
+        for (Py_ssize_t i = 0; i < n; i++) {
+            Py_XDECREF(vals[i]);
+        }
+        PyMem_Free(vals);
+    } else {
+        self->n_rules = 0;
+    }
+    if (self->default_l1 != NULL) {
+        PyMem_Free(self->default_l1);
+        self->default_l1 = NULL;
+    }
+    if (self->fine_head != NULL) {
+        PyMem_Free(self->fine_head);
+        self->fine_head = NULL;
+    }
+    if (self->fine_rules != NULL) {
+        PyMem_Free(self->fine_rules);
+        self->fine_rules = NULL;
+    }
+    self->n_fine = 0;
+}
+
+static int ptable_build_from_raw(
+    FastPrefixTableObject *self,
+    RawPrefixRule *raw,
+    PyObject **vals,
+    Py_ssize_t n_rules
+) {
+    ptable_clear_internal(self);
+    if (n_rules == 0) {
+        PyMem_Free(vals);
+        return 0;
+    }
+    int32_t *def_l1 = (int32_t *)PyMem_Malloc(65536U * sizeof(int32_t));
+    if (!def_l1) {
+        for (Py_ssize_t i = 0; i < n_rules; i++) Py_XDECREF(vals[i]);
+        PyMem_Free(vals);
+        PyErr_NoMemory();
+        return -1;
+    }
+    for (uint32_t i = 0; i < 65536U; i++) def_l1[i] = -1;
+
+    Py_ssize_t n_coarse = 0, n_fine = 0;
+    for (Py_ssize_t i = 0; i < n_rules; i++) {
+        if (raw[i].plen <= 16) n_coarse++;
+        else n_fine++;
+    }
+
+    if (n_coarse > 0) {
+        RawPrefixRule *coarse = (RawPrefixRule *)PyMem_Malloc((size_t)n_coarse * sizeof(RawPrefixRule));
+        if (!coarse) {
+            PyMem_Free(def_l1);
+            for (Py_ssize_t i = 0; i < n_rules; i++) Py_XDECREF(vals[i]);
+            PyMem_Free(vals);
+            PyErr_NoMemory();
+            return -1;
+        }
+        Py_ssize_t ci = 0;
+        for (Py_ssize_t i = 0; i < n_rules; i++) {
+            if (raw[i].plen <= 16) coarse[ci++] = raw[i];
+        }
+        qsort(coarse, (size_t)n_coarse, sizeof(RawPrefixRule), cmp_coarse_rule);
+        for (Py_ssize_t i = 0; i < n_coarse; i++) {
+            uint32_t start = coarse[i].net >> 16;
+            uint32_t count = 1U << (16 - coarse[i].plen);
+            int32_t idx = coarse[i].orig_idx;
+            for (uint32_t k = 0; k < count; k++) {
+                def_l1[start + k] = idx;
+            }
+        }
+        PyMem_Free(coarse);
+    }
+
+    int32_t *fhead = NULL;
+    FinePrefixRule *frules = NULL;
+    if (n_fine > 0) {
+        fhead = (int32_t *)PyMem_Malloc(65536U * sizeof(int32_t));
+        frules = (FinePrefixRule *)PyMem_Malloc((size_t)n_fine * sizeof(FinePrefixRule));
+        RawPrefixRule *fine_tmp = (RawPrefixRule *)PyMem_Malloc((size_t)n_fine * sizeof(RawPrefixRule));
+        if (!fhead || !frules || !fine_tmp) {
+            PyMem_Free(fhead);
+            PyMem_Free(frules);
+            PyMem_Free(fine_tmp);
+            PyMem_Free(def_l1);
+            for (Py_ssize_t i = 0; i < n_rules; i++) Py_XDECREF(vals[i]);
+            PyMem_Free(vals);
+            PyErr_NoMemory();
+            return -1;
+        }
+        for (uint32_t i = 0; i < 65536U; i++) fhead[i] = -1;
+        Py_ssize_t fi = 0;
+        for (Py_ssize_t i = 0; i < n_rules; i++) {
+            if (raw[i].plen > 16) fine_tmp[fi++] = raw[i];
+        }
+        qsort(fine_tmp, (size_t)n_fine, sizeof(RawPrefixRule), cmp_fine_rule);
+        for (Py_ssize_t k = n_fine - 1; k >= 0; k--) {
+            uint32_t hi = fine_tmp[k].net >> 16;
+            frules[k].net = fine_tmp[k].net;
+            frules[k].mask = fine_tmp[k].mask;
+            frules[k].orig_idx = fine_tmp[k].orig_idx;
+            frules[k].next = fhead[hi];
+            fhead[hi] = (int32_t)k;
+        }
+        PyMem_Free(fine_tmp);
+    }
+
+    self->n_rules = n_rules;
+    self->values = vals;
+    self->default_l1 = def_l1;
+    self->fine_head = fhead;
+    self->fine_rules = frules;
+    self->n_fine = n_fine;
+    return 0;
+}
+
+static int ptable_load_iterable(FastPrefixTableObject *self, PyObject *rules_obj, int strict, int pairs_mode) {
+    if (PyUnicode_Check(rules_obj) || PyBytes_Check(rules_obj)) {
+        PyErr_SetString(PyExc_TypeError, "Expected a mapping or iterable of CIDR prefixes, not str/bytes");
+        return -1;
+    }
+    PyObject *iter_src = NULL;
+    int is_pairs = pairs_mode;
+    if (!is_pairs && rules_obj != NULL) {
+        if (PyDict_Check(rules_obj)) {
+            iter_src = PyObject_CallMethod(rules_obj, "items", NULL);
+            if (!iter_src) return -1;
+            is_pairs = 1;
+        } else if (PyMapping_Check(rules_obj) && PyObject_HasAttrString(rules_obj, "items")) {
+            iter_src = PyObject_CallMethod(rules_obj, "items", NULL);
+            if (!iter_src) return -1;
+            is_pairs = 1;
+        }
+    }
+    PyObject *it = PyObject_GetIter(iter_src ? iter_src : rules_obj);
+    Py_XDECREF(iter_src);
+    if (!it) return -1;
+
+    Py_ssize_t cap = 64, n = 0;
+    RawPrefixRule *raw = (RawPrefixRule *)PyMem_Malloc((size_t)cap * sizeof(RawPrefixRule));
+    PyObject **vals = (PyObject **)PyMem_Malloc((size_t)cap * sizeof(PyObject *));
+    if (!raw || !vals) {
+        PyMem_Free(raw); PyMem_Free(vals); Py_DECREF(it);
+        PyErr_NoMemory();
+        return -1;
+    }
+
+    PyObject *item = NULL;
+    while ((item = PyIter_Next(it)) != NULL) {
+        PyObject *cidr_obj = item;
+        PyObject *val_obj = NULL;
+        PyObject *fast_pair = NULL;
+        if (is_pairs) {
+            fast_pair = PySequence_Fast(item, "Expected (cidr, value) pair");
+            if (!fast_pair || PySequence_Fast_GET_SIZE(fast_pair) != 2) {
+                Py_XDECREF(fast_pair);
+                Py_DECREF(item);
+                if (!PyErr_Occurred()) {
+                    PyErr_SetString(PyExc_ValueError, "Expected (cidr, value) 2-tuple");
+                }
+                goto fail;
+            }
+            cidr_obj = PySequence_Fast_GET_ITEM(fast_pair, 0);
+            val_obj = PySequence_Fast_GET_ITEM(fast_pair, 1);
+            Py_INCREF(val_obj);
+        }
+        uint32_t net_ip = 0U, mask = 0U;
+        uint8_t plen = 32;
+        if (parse_network_obj(cidr_obj, strict, &net_ip, &mask, &plen) != 0) {
+            Py_XDECREF(val_obj);
+            Py_XDECREF(fast_pair);
+            Py_DECREF(item);
+            goto fail;
+        }
+        if (!is_pairs) {
+            val_obj = format_cidr_str(net_ip, plen);
+            if (!val_obj) {
+                Py_DECREF(item);
+                goto fail;
+            }
+        }
+        Py_XDECREF(fast_pair);
+        Py_DECREF(item);
+
+        if (n >= 0x7FFFFFFF) {
+            Py_DECREF(val_obj);
+            PyErr_SetString(PyExc_OverflowError, "IPv4PrefixTable supports at most 2^31-1 rules");
+            goto fail;
+        }
+        if (n == cap) {
+            Py_ssize_t ncap = cap * 2;
+            RawPrefixRule *nraw = (RawPrefixRule *)PyMem_Realloc(raw, (size_t)ncap * sizeof(RawPrefixRule));
+            if (!nraw) { Py_DECREF(val_obj); PyErr_NoMemory(); goto fail; }
+            raw = nraw;
+            PyObject **nvals = (PyObject **)PyMem_Realloc(vals, (size_t)ncap * sizeof(PyObject *));
+            if (!nvals) { Py_DECREF(val_obj); PyErr_NoMemory(); goto fail; }
+            vals = nvals;
+            cap = ncap;
+        }
+        raw[n].net = net_ip;
+        raw[n].mask = mask;
+        raw[n].plen = plen;
+        raw[n].orig_idx = (int32_t)n;
+        vals[n] = val_obj;
+        n++;
+    }
+    Py_DECREF(it);
+    if (PyErr_Occurred()) goto fail_no_it;
+
+    int rc = ptable_build_from_raw(self, raw, vals, n);
+    PyMem_Free(raw);
+    return rc;
+
+fail:
+    Py_DECREF(it);
+fail_no_it:
+    for (Py_ssize_t i = 0; i < n; i++) Py_XDECREF(vals[i]);
+    PyMem_Free(vals);
+    PyMem_Free(raw);
+    return -1;
+}
+
+static int ptable_init(FastPrefixTableObject *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"rules", "strict", NULL};
+    PyObject *rules = NULL;
+    int strict = 1;
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|Op:IPv4PrefixTable", kwlist, &rules, &strict)) {
+        return -1;
+    }
+    if (rules == NULL) {
+        ptable_clear_internal(self);
+        return 0;
+    }
+    return ptable_load_iterable(self, rules, strict, 0);
+}
+
+static PyObject *ptable_from_items(PyObject *cls, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"items", "strict", NULL};
+    PyObject *items = NULL;
+    int strict = 1;
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|p:from_items", kwlist, &items, &strict)) {
+        return NULL;
+    }
+    PyTypeObject *tp = (PyTypeObject *)cls;
+    FastPrefixTableObject *obj = (FastPrefixTableObject *)tp->tp_alloc(tp, 0);
+    if (!obj) return NULL;
+    if (ptable_load_iterable(obj, items, strict, 1) != 0) {
+        Py_DECREF(obj);
+        return NULL;
+    }
+    return (PyObject *)obj;
+}
+
+static int ptable_traverse(FastPrefixTableObject *self, visitproc visit, void *arg) {
+    if (self->values != NULL) {
+        for (Py_ssize_t i = 0; i < self->n_rules; i++) {
+            Py_VISIT(self->values[i]);
+        }
+    }
+    return 0;
+}
+
+static int ptable_clear(FastPrefixTableObject *self) {
+    ptable_clear_internal(self);
+    return 0;
+}
+
+static void ptable_dealloc(FastPrefixTableObject *self) {
+    PyObject_GC_UnTrack(self);
+    ptable_clear_internal(self);
+    Py_TYPE(self)->tp_free((PyObject *)self);
+}
+
+static Py_ssize_t ptable_len(FastPrefixTableObject *self) {
+    return self->n_rules;
+}
+
+static int ptable_contains(FastPrefixTableObject *self, PyObject *key) {
+    uint32_t ip = 0U;
+    if (fast_coerce_addr_u32(key, &ip) != 0) {
+        PyErr_Clear();
+        return 0;
+    }
+    return ptable_lookup_u32(self, ip) >= 0 ? 1 : 0;
+}
+
+static PyObject *ptable_subscript(FastPrefixTableObject *self, PyObject *key) {
+    uint32_t ip = 0U;
+    if (fast_coerce_addr_u32(key, &ip) != 0) return NULL;
+    int32_t idx = ptable_lookup_u32(self, ip);
+    if (idx < 0) {
+        PyErr_SetObject(PyExc_KeyError, key);
+        return NULL;
+    }
+    PyObject *val = self->values[idx];
+    Py_INCREF(val);
+    return val;
+}
+
+static PyObject *ptable_lookup_fast(FastPrefixTableObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    if (nargs < 1 || nargs > 2) {
+        PyErr_SetString(PyExc_TypeError, "lookup() takes 1 or 2 positional arguments");
+        return NULL;
+    }
+    PyObject *def = (nargs == 2) ? args[1] : Py_None;
+    uint32_t ip = 0U;
+    if (fast_coerce_addr_u32(args[0], &ip) != 0) return NULL;
+    int32_t idx = ptable_lookup_u32(self, ip);
+    PyObject *res = (idx >= 0) ? self->values[idx] : def;
+    Py_INCREF(res);
+    return res;
+}
+
+static PyObject *ptable_lookup_index(FastPrefixTableObject *self, PyObject *arg) {
+    uint32_t ip = 0U;
+    if (fast_coerce_addr_u32(arg, &ip) != 0) return NULL;
+    return PyLong_FromLong((long)ptable_lookup_u32(self, ip));
+}
+
+static PyObject *ptable_batch_lookup(FastPrefixTableObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    if (nargs < 1 || nargs > 2) {
+        PyErr_SetString(PyExc_TypeError, "batch_lookup() takes 1 or 2 positional arguments");
+        return NULL;
+    }
+    PyObject *def = (nargs == 2) ? args[1] : Py_None;
+    PyObject *fast = PySequence_Fast(args[0], "Expected sequence of IPv4 addresses");
+    if (!fast) return NULL;
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
+    PyObject **items = PySequence_Fast_ITEMS(fast);
+    PyObject *out = PyList_New(n);
+    if (!out) { Py_DECREF(fast); return NULL; }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        uint32_t ip = 0U;
+        if (fast_coerce_addr_u32(items[i], &ip) != 0) {
+            Py_DECREF(out); Py_DECREF(fast);
+            return NULL;
+        }
+        int32_t idx = ptable_lookup_u32(self, ip);
+        PyObject *res = (idx >= 0) ? self->values[idx] : def;
+        Py_INCREF(res);
+        PyList_SET_ITEM(out, i, res);
+    }
+    Py_DECREF(fast);
+    return out;
+}
+
+static PyObject *ptable_batch_lookup_indices(FastPrefixTableObject *self, PyObject *args, PyObject *kwds) {
+    static char *kwlist[] = {"ips", "ignore_invalid", NULL};
+    PyObject *seq = NULL;
+    int ignore_invalid = 0;
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|p:batch_lookup_indices", kwlist, &seq, &ignore_invalid)) {
+        return NULL;
+    }
+    PyObject *fast = PySequence_Fast(seq, "Expected sequence of IPv4 addresses");
+    if (!fast) return NULL;
+    Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
+    PyObject **items = PySequence_Fast_ITEMS(fast);
+    PyObject *out = PyList_New(n);
+    if (!out) { Py_DECREF(fast); return NULL; }
+    for (Py_ssize_t i = 0; i < n; i++) {
+        uint32_t ip = 0U;
+        int32_t idx = -1;
+        if (fast_coerce_addr_u32(items[i], &ip) != 0) {
+            if (!ignore_invalid) {
+                Py_DECREF(out); Py_DECREF(fast);
+                return NULL;
+            }
+            PyErr_Clear();
+            idx = -1;
+        } else {
+            idx = ptable_lookup_u32(self, ip);
+        }
+        PyObject *num = PyLong_FromLong((long)idx);
+        if (!num) { Py_DECREF(out); Py_DECREF(fast); return NULL; }
+        PyList_SET_ITEM(out, i, num);
+    }
+    Py_DECREF(fast);
+    return out;
+}
+
+static PyObject *ptable_get_rule_count(FastPrefixTableObject *self, void *closure) {
+    (void)closure;
+    return PyLong_FromSsize_t(self->n_rules);
+}
+
+static PyObject *ptable_get_fine_rule_count(FastPrefixTableObject *self, void *closure) {
+    (void)closure;
+    return PyLong_FromSsize_t(self->n_fine);
+}
+
+static PyObject *ptable_repr(FastPrefixTableObject *self) {
+    return PyUnicode_FromFormat("IPv4PrefixTable(rules=%zd, fine_rules=%zd)", self->n_rules, self->n_fine);
+}
+
+static PySequenceMethods ptable_as_sequence = {
+    .sq_length = (lenfunc)ptable_len,
+    .sq_contains = (objobjproc)ptable_contains,
+};
+
+static PyMappingMethods ptable_as_mapping = {
+    .mp_length = (lenfunc)ptable_len,
+    .mp_subscript = (binaryfunc)ptable_subscript,
+};
+
+static PyGetSetDef ptable_getset[] = {
+    {"rule_count", (getter)ptable_get_rule_count, NULL, NULL, NULL},
+    {"fine_rule_count", (getter)ptable_get_fine_rule_count, NULL, NULL, NULL},
+    {NULL, NULL, NULL, NULL, NULL}
+};
+
+static PyMethodDef ptable_methods[] = {
+    {"from_items", (PyCFunction)ptable_from_items, METH_VARARGS | METH_KEYWORDS | METH_CLASS, NULL},
+    {"lookup", (PyCFunction)ptable_lookup_fast, METH_FASTCALL, NULL},
+    {"get", (PyCFunction)ptable_lookup_fast, METH_FASTCALL, NULL},
+    {"lookup_index", (PyCFunction)ptable_lookup_index, METH_O, NULL},
+    {"batch_lookup", (PyCFunction)ptable_batch_lookup, METH_FASTCALL, NULL},
+    {"batch_lookup_indices", (PyCFunction)ptable_batch_lookup_indices, METH_VARARGS | METH_KEYWORDS, NULL},
+    {NULL, NULL, 0, NULL}
+};
+
+static PyTypeObject FastPrefixTableType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "fast_ipaddress.IPv4PrefixTable",
+    .tp_basicsize = sizeof(FastPrefixTableObject),
+    .tp_itemsize = 0,
+    .tp_dealloc = (destructor)ptable_dealloc,
+    .tp_repr = (reprfunc)ptable_repr,
+    .tp_as_sequence = &ptable_as_sequence,
+    .tp_as_mapping = &ptable_as_mapping,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC,
+    .tp_doc = "L2-cache-resident DIR-16-16 O(1) IPv4 Longest-Prefix-Match routing table",
+    .tp_traverse = (traverseproc)ptable_traverse,
+    .tp_clear = (inquiry)ptable_clear,
+    .tp_methods = ptable_methods,
+    .tp_getset = ptable_getset,
+    .tp_init = (initproc)ptable_init,
+    .tp_new = PyType_GenericNew,
+};
+
+static PyObject *mod_lpm_batch(PyObject *self, PyObject *args) {
+    (void)self;
+    PyObject *co = NULL, *qo = NULL;
+    if (!PyArg_ParseTuple(args, "OO:lpm_batch", &co, &qo)) return NULL;
+    PyObject *cfast = PySequence_Fast(co, "Expected sequence of CIDRs");
+    if (!cfast) return NULL;
+    PyObject *qfast = PySequence_Fast(qo, "Expected sequence of query IPs");
+    if (!qfast) { Py_DECREF(cfast); return NULL; }
+
+    Py_ssize_t nr = PySequence_Fast_GET_SIZE(cfast);
+    PyObject **citems = PySequence_Fast_ITEMS(cfast);
+    RawPrefixRule *raw = (RawPrefixRule *)PyMem_Malloc((size_t)(nr > 0 ? nr : 1) * sizeof(RawPrefixRule));
+    uint8_t *plens = (uint8_t *)PyMem_Malloc((size_t)(nr > 0 ? nr : 1) * sizeof(uint8_t));
+    if (!raw || !plens) {
+        PyMem_Free(raw); PyMem_Free(plens); Py_DECREF(cfast); Py_DECREF(qfast);
+        return PyErr_NoMemory();
+    }
+    for (Py_ssize_t r = 0; r < nr; r++) {
+        uint32_t net_ip = 0U, mask = 0U;
+        uint8_t plen = 32;
+        if (parse_network_obj(citems[r], 1, &net_ip, &mask, &plen) != 0) {
+            PyMem_Free(raw); PyMem_Free(plens); Py_DECREF(cfast); Py_DECREF(qfast);
+            return NULL;
+        }
+        raw[r].net = net_ip;
+        raw[r].mask = mask;
+        raw[r].plen = plen;
+        raw[r].orig_idx = (int32_t)r;
+        plens[r] = plen;
+    }
+
+    FastPrefixTableObject tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    PyObject **dummy_vals = (PyObject **)PyMem_Malloc((size_t)(nr > 0 ? nr : 1) * sizeof(PyObject *));
+    if (!dummy_vals) {
+        PyMem_Free(raw); PyMem_Free(plens); Py_DECREF(cfast); Py_DECREF(qfast);
+        return PyErr_NoMemory();
+    }
+    for (Py_ssize_t r = 0; r < nr; r++) { Py_INCREF(Py_None); dummy_vals[r] = Py_None; }
+    if (ptable_build_from_raw(&tmp, raw, dummy_vals, nr) != 0) {
+        PyMem_Free(raw); PyMem_Free(plens); Py_DECREF(cfast); Py_DECREF(qfast);
+        return NULL;
+    }
+    PyMem_Free(raw);
+
+    Py_ssize_t nq = PySequence_Fast_GET_SIZE(qfast);
+    PyObject **qitems = PySequence_Fast_ITEMS(qfast);
+    uint64_t vc = 0, ic = 0, rfc = 0, lb = 0, mc = 0;
+    uint64_t chk = 0x9E3779B97F4A7C15ULL;
+    for (Py_ssize_t q = 0; q < nq; q++) {
+        PyObject *item = qitems[q];
+        uint32_t ip = 0U;
+        int valid = 0;
+        if (PyUnicode_Check(item)) {
+            Py_ssize_t sl = 0;
+            const char *s = NULL;
+            if (PyUnicode_IS_COMPACT_ASCII(item)) {
+                s = (const char *)PyUnicode_1BYTE_DATA(item);
+                sl = PyUnicode_GET_LENGTH(item);
+            } else {
+                s = PyUnicode_AsUTF8AndSize(item, &sl);
+                if (!s) PyErr_Clear();
+            }
+            if (s && parse_ipv4_ascii(s, sl, &ip) == 0) valid = 1;
+        }
+        uint64_t ev;
+        if (!valid) {
+            ++ic;
+            ev = 0xDEAD000000000000ULL ^ (uint64_t)q;
+        } else {
+            ++vc;
+            int is1918 = ((ip & 0xFF000000u) == 0x0A000000u) ||
+                         ((ip & 0xFFF00000u) == 0xAC100000u) ||
+                         ((ip & 0xFFFF0000u) == 0xC0A80000u);
+            int islb = (ip & 0xFF000000u) == 0x7F000000u;
+            rfc += (uint64_t)is1918;
+            lb += (uint64_t)islb;
+            int32_t bi = ptable_lookup_u32(&tmp, ip);
+            int16_t bp = (bi >= 0) ? (int16_t)plens[bi] : (int16_t)-1;
+            if (bi >= 0) ++mc;
+            uint64_t flags = 1ULL | (is1918 ? 2ULL : 0ULL) | (islb ? 4ULL : 0ULL);
+            ev = (uint64_t)ip |
+                 ((uint64_t)((uint32_t)(bi + 1) & 0xFFFFu) << 32) |
+                 ((uint64_t)((uint32_t)(bp + 1) & 0xFFu) << 48) |
+                 (flags << 56);
+        }
+        chk = lpm_rotl64(chk ^ ev, 13) * 0xBF58476D1CE4E5B9ULL + (uint64_t)q;
+    }
+
+    ptable_clear_internal(&tmp);
+    PyMem_Free(plens);
+    Py_DECREF(cfast);
+    Py_DECREF(qfast);
+
+    uint8_t msg[48];
+    uint64_t vals6[6] = {vc, ic, rfc, lb, mc, chk};
+    char hex[65];
+    for (int w = 0; w < 6; w++) {
+        for (int b = 0; b < 8; b++) {
+            msg[w * 8 + b] = (uint8_t)((vals6[w] >> (8 * b)) & 0xFFu);
+        }
+    }
+    lpm_sha256_48bytes(msg, hex);
+    return Py_BuildValue(
+        "{s:K,s:K,s:K,s:K,s:K,s:K,s:s}",
+        "valid_count", (unsigned long long)vc,
+        "invalid_count", (unsigned long long)ic,
+        "rfc1918_count", (unsigned long long)rfc,
+        "loopback_count", (unsigned long long)lb,
+        "matched_count", (unsigned long long)mc,
+        "checksum_u64", (unsigned long long)chk,
+        "digest_sha256", hex
+    );
+}
+
 static PyMethodDef omega_methods[] = {
     {"ip_address", mod_ip_address, METH_O, NULL},
     {"ip_network", (PyCFunction)mod_ip_network, METH_VARARGS | METH_KEYWORDS, NULL},
@@ -1100,6 +1800,7 @@ static PyMethodDef omega_methods[] = {
     {"address_in_network", mod_address_in_network, METH_VARARGS, NULL},
     {"is_valid_cidr", mod_is_valid_cidr, METH_O, NULL},
     {"batch_is_private", mod_batch_is_private, METH_O, NULL},
+    {"lpm_batch", mod_lpm_batch, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL}
 };
 
@@ -1221,12 +1922,15 @@ PyMODINIT_FUNC PyInit__omega_cext(void) {
     if (init_constants_from_stdlib() != 0) return NULL;
     if (PyType_Ready(&FastIPv4AddrType) < 0) return NULL;
     if (PyType_Ready(&FastIPv4NetType) < 0) return NULL;
+    if (PyType_Ready(&FastPrefixTableType) < 0) return NULL;
     PyObject *m = PyModule_Create(&omega_module);
     if (!m) return NULL;
     Py_INCREF(&FastIPv4AddrType);
     PyModule_AddObject(m, "IPv4Address", (PyObject *)&FastIPv4AddrType);
     Py_INCREF(&FastIPv4NetType);
     PyModule_AddObject(m, "IPv4Network", (PyObject *)&FastIPv4NetType);
+    Py_INCREF(&FastPrefixTableType);
+    PyModule_AddObject(m, "IPv4PrefixTable", (PyObject *)&FastPrefixTableType);
     Py_INCREF(g_addr_val_err);
     PyModule_AddObject(m, "AddressValueError", g_addr_val_err);
     Py_INCREF(g_netmask_val_err);

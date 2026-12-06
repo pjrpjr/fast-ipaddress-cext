@@ -130,6 +130,111 @@ class TestFastIPAddressParity(unittest.TestCase):
         self.assertFalse(fip.is_valid_cidr("10.0.0.0/33"))
         self.assertEqual(fip.batch_is_private(["10.0.0.1", "8.8.8.8", "192.168.1.1"]), [True, False, True])
 
+    def test_ipv4_prefix_table_lpm_differential_parity(self) -> None:
+        rules = [
+            ("0.0.0.0/0", "default"),
+            ("10.0.0.0/8", "corp-10"),
+            ("10.20.0.0/16", "vpc-east"),
+            ("10.20.30.0/24", "subnet-a"),
+            ("10.20.30.40/32", "host-vip"),
+            ("172.16.0.0/12", "rfc1918-172"),
+            ("192.168.1.0/24", "lan-1"),
+            ("192.168.1.128/25", "lan-1-hi"),
+            ("192.168.1.128/25", "duplicate-must-lose-to-first"),
+            ("198.51.100.0/24", "doc-net"),
+            ("203.0.113.64/26", "edge-64"),
+        ]
+        table = fip.IPv4PrefixTable.from_items(rules)
+        self.assertEqual(len(table), len(rules))
+        self.assertEqual(table.rule_count, len(rules))
+        self.assertEqual(table.fine_rule_count, 7)
+
+        # Reference oracle using Python stdlib ipaddress (longest prefix, lowest index tiebreak)
+        ref_nets = [(ipaddress.IPv4Network(c), v, idx) for idx, (c, v) in enumerate(rules)]
+
+        def ref_lpm(ip_s: str):
+            addr = ipaddress.IPv4Address(ip_s)
+            best = None
+            for net, val, idx in ref_nets:
+                if addr in net:
+                    if best is None or net.prefixlen > best[0] or (net.prefixlen == best[0] and idx < best[2]):
+                        best = (net.prefixlen, val, idx)
+            return best
+
+        probes = [
+            "8.8.8.8",
+            "10.1.2.3",
+            "10.20.0.1",
+            "10.20.30.1",
+            "10.20.30.40",
+            "10.20.30.41",
+            "172.16.0.1",
+            "172.31.255.254",
+            "172.32.0.1",
+            "192.168.1.5",
+            "192.168.1.128",
+            "192.168.1.254",
+            "198.51.100.99",
+            "203.0.113.63",
+            "203.0.113.64",
+            "203.0.113.127",
+            "203.0.113.128",
+            "255.255.255.255",
+        ]
+        for p in probes:
+            best = ref_lpm(p)
+            assert best is not None
+            _, exp_val, exp_idx = best
+            self.assertEqual(table.lookup(p), exp_val)
+            self.assertEqual(table.get(p), exp_val)
+            self.assertEqual(table[p], exp_val)
+            self.assertEqual(table.lookup_index(p), exp_idx)
+            self.assertIn(p, table)
+            self.assertEqual(table.lookup(fip.IPv4Address(p)), exp_val)
+            self.assertEqual(table.lookup(int(ipaddress.IPv4Address(p))), exp_val)
+
+        self.assertEqual(table.batch_lookup(probes), [ref_lpm(p)[1] for p in probes])
+        self.assertEqual(table.batch_lookup_indices(probes), [ref_lpm(p)[2] for p in probes])
+
+        # Non-default table & unmatched/invalid handling
+        no_def = fip.IPv4PrefixTable({"10.0.0.0/8": "priv", "10.0.1.0/24": "sub"})
+        self.assertEqual(no_def["10.0.1.5"], "sub")
+        self.assertIsNone(no_def.lookup("8.8.8.8"))
+        self.assertEqual(no_def.lookup("8.8.8.8", "MISS"), "MISS")
+        self.assertNotIn("8.8.8.8", no_def)
+        self.assertNotIn("999.0.0.1", no_def)
+        with self.assertRaises(KeyError):
+            _ = no_def["8.8.8.8"]
+        with self.assertRaises(ipaddress.AddressValueError):
+            no_def.lookup("192.168.1.256")
+        with self.assertRaises(TypeError):
+            fip.IPv4PrefixTable("10.0.0.0/8")
+
+        # Empty table and sequence-of-CIDRs constructor
+        empty = fip.IPv4PrefixTable()
+        self.assertEqual(len(empty), 0)
+        self.assertIsNone(empty.lookup("10.0.0.1"))
+        self.assertEqual(empty.lookup_index("10.0.0.1"), -1)
+        seq_tbl = fip.IPv4PrefixTable(["10.0.0.0/8", "10.20.0.0/16"])
+        self.assertEqual(seq_tbl.lookup("10.20.1.1"), "10.20.0.0/16")
+        self.assertEqual(
+            no_def.batch_lookup_indices(["10.0.1.5", "bad-ip", "8.8.8.8"], ignore_invalid=True),
+            [1, -1, -1],
+        )
+
+    def test_lpm_batch_deterministic_digest(self) -> None:
+        cidrs = ["10.0.0.0/8", "10.1.0.0/16", "10.1.2.0/24", "192.168.0.0/16", "127.0.0.0/8"]
+        queries = ["10.1.2.3", "10.2.3.4", "127.0.0.1", "8.8.8.8", "192.168.1.256", "not-ip"]
+        r1 = fip.lpm_batch(cidrs, queries)
+        r2 = fip.lpm_batch(cidrs, queries)
+        self.assertEqual(r1, r2)
+        self.assertEqual(r1["valid_count"], 4)
+        self.assertEqual(r1["invalid_count"], 2)
+        self.assertEqual(r1["rfc1918_count"], 2)
+        self.assertEqual(r1["loopback_count"], 1)
+        self.assertEqual(r1["matched_count"], 3)
+        self.assertEqual(len(r1["digest_sha256"]), 64)
+
 
 if __name__ == "__main__":
     unittest.main()

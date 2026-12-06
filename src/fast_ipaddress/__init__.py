@@ -8,6 +8,7 @@ from fast_ipaddress._omega_cext import (
     AddressValueError,
     IPv4Address,
     IPv4Network,
+    IPv4PrefixTable,
     NetmaskValueError,
     address_in_network,
     batch_is_private,
@@ -17,16 +18,18 @@ from fast_ipaddress._omega_cext import (
     ip_network,
     is_ipv4_address,
     is_valid_cidr,
+    lpm_batch,
     summarize_address_range as _summarize_address_range,
 )
 
-__version__ = "1.1.2"
+__version__ = "1.2.0"
 
 __all__ = [
     "__version__",
     "AddressValueError",
     "IPv4Address",
     "IPv4Network",
+    "IPv4PrefixTable",
     "NetmaskValueError",
     "address_in_network",
     "batch_is_private",
@@ -36,6 +39,7 @@ __all__ = [
     "ip_network",
     "is_ipv4_address",
     "is_valid_cidr",
+    "lpm_batch",
     "patch_requests",
     "summarize_address_range",
 ]
