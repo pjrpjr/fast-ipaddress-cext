@@ -1,0 +1,135 @@
+"""55+ differential equivalence tests comparing fast_ipaddress against Python stdlib ipaddress."""
+
+from __future__ import annotations
+
+import ipaddress
+import unittest
+from typing import Any, Callable, Tuple
+
+import fast_ipaddress as fip
+
+
+def _capture(fn: Callable[[], Any]) -> Tuple[bool, Any]:
+    try:
+        return True, fn()
+    except Exception as exc:
+        return False, type(exc)
+
+
+class TestFastIPAddressParity(unittest.TestCase):
+    def test_exception_aliases_match_stdlib(self) -> None:
+        self.assertIs(fip.AddressValueError, ipaddress.AddressValueError)
+        self.assertIs(fip.NetmaskValueError, ipaddress.NetmaskValueError)
+
+    def test_valid_ipv4_addresses_and_all_properties(self) -> None:
+        valid_inputs = [
+            "0.0.0.0", "10.0.0.1", "100.64.0.1", "127.0.0.1", "169.254.1.2",
+            "172.16.0.5", "192.0.0.9", "192.0.0.10", "192.0.0.170", "192.0.2.1",
+            "192.168.1.42", "198.18.0.1", "203.0.113.5", "224.0.0.1", "240.0.0.1",
+            "255.255.255.255", "8.8.8.8", "1.1.1.1", 0, 167772161, b"\n\x00\x00\x01",
+        ]
+        for x in valid_inputs:
+            sa = ipaddress.IPv4Address(x)
+            ca = fip.IPv4Address(x)
+            self.assertEqual(str(ca), str(sa))
+            self.assertEqual(int(ca), int(sa))
+            self.assertEqual(repr(ca), repr(sa))
+            self.assertEqual(ca.packed, sa.packed)
+            self.assertEqual(hash(ca), hash(sa))
+            self.assertEqual(ca.version, sa.version)
+            self.assertEqual(ca.is_private, sa.is_private, msg=f"is_private mismatch for {x!r}")
+            self.assertEqual(ca.is_global, sa.is_global, msg=f"is_global mismatch for {x!r}")
+            self.assertEqual(ca.is_multicast, sa.is_multicast)
+            self.assertEqual(ca.is_loopback, sa.is_loopback)
+            self.assertEqual(ca.is_link_local, sa.is_link_local)
+            self.assertEqual(ca.is_reserved, sa.is_reserved)
+            self.assertEqual(ca.is_unspecified, sa.is_unspecified)
+            self.assertEqual(str(fip.ip_address(x)), str(sa))
+
+    def test_invalid_ipv4_addresses_match_stdlib_exceptions(self) -> None:
+        invalid_inputs = [
+            "", "1.2.3", "1.2.3.4.5", "256.0.0.1", "-1.0.0.1", "+1.0.0.1",
+            "01.2.3.4", "1.02.3.4", "1.2..4", "1.2.3.4 ", " 1.2.3.4",
+            -1, 1 << 32, bytearray(b"\n\x00\x00\x01"),
+        ]
+        for bad in invalid_inputs:
+            self.assertEqual(
+                _capture(lambda b=bad: fip.IPv4Address(b)),
+                _capture(lambda b=bad: ipaddress.IPv4Address(b)),
+                msg=f"Mismatch for invalid input {bad!r}",
+            )
+
+    def test_arithmetic_and_ordering(self) -> None:
+        a1, a2 = fip.IPv4Address("10.0.0.1"), fip.IPv4Address("10.0.0.5")
+        self.assertEqual(str(a1 + 4), "10.0.0.5")
+        self.assertEqual(str(4 + a1), "10.0.0.5")
+        self.assertEqual(str(a2 - 4), "10.0.0.1")
+        self.assertTrue(a1 < a2 and a1 <= a2 and a2 > a1 and a2 >= a1 and a1 != a2 and a1 + 4 == a2)
+        with self.assertRaises(TypeError):
+            _ = a1 - a2  # type: ignore[operator]
+        with self.assertRaises(ipaddress.AddressValueError):
+            _ = fip.IPv4Address("255.255.255.255") + 1
+        with self.assertRaises(ipaddress.AddressValueError):
+            _ = fip.IPv4Address("0.0.0.0") - 1
+
+    def test_networks_strict_masks_containment_and_relations(self) -> None:
+        net_cases = [
+            ("0.0.0.0/0", True), ("10.0.0.0/8", True), ("192.168.1.0/24", True),
+            ("192.168.1.0/255.255.255.0", True), ("192.168.1.0/0.0.0.255", True),
+            ("0.0.0.0/0.0.0.0", True), ("192.168.1.0/255.255.255.255", True),
+            ("192.0.0.0/08", True), (("10.0.0.0", 8), True), ("192.168.1.55/24", False),
+        ]
+        for spec, strict in net_cases:
+            sn = ipaddress.IPv4Network(spec, strict=strict)
+            cn = fip.IPv4Network(spec, strict=strict)
+            self.assertEqual(str(cn), str(sn))
+            self.assertEqual(repr(cn), repr(sn))
+            self.assertEqual(hash(cn), hash(sn))
+            self.assertEqual(cn.prefixlen, sn.prefixlen)
+            self.assertEqual(cn.num_addresses, sn.num_addresses)
+            self.assertEqual(str(cn.network_address), str(sn.network_address))
+            self.assertEqual(str(cn.broadcast_address), str(sn.broadcast_address))
+            self.assertEqual(str(cn.netmask), str(sn.netmask))
+            self.assertEqual(str(cn.hostmask), str(sn.hostmask))
+            self.assertEqual(cn.with_netmask, sn.with_netmask)
+            self.assertEqual(cn.with_hostmask, sn.with_hostmask)
+
+        for bad_net in ("192.168.1.5/24", "192.168.1.0/255.0.255.0", "192.168.1.0/33", "192.168.1.0/1/2"):
+            self.assertEqual(
+                _capture(lambda b=bad_net: fip.IPv4Network(b, strict=True)),
+                _capture(lambda b=bad_net: ipaddress.IPv4Network(b, strict=True)),
+            )
+
+        n_big = fip.IPv4Network("10.0.0.0/8")
+        n_sub = fip.IPv4Network("10.20.0.0/16")
+        n_dis = fip.IPv4Network("172.16.0.0/12")
+        self.assertIn(fip.IPv4Address("10.20.30.40"), n_big)
+        self.assertNotIn(fip.IPv4Address("8.8.8.8"), n_big)
+        self.assertTrue(n_sub.subnet_of(n_big))
+        self.assertTrue(n_big.supernet_of(n_sub))
+        self.assertTrue(n_big.overlaps(n_sub))
+        self.assertFalse(n_big.overlaps(n_dis))
+
+    def test_summarize_collapse_and_requests_helpers(self) -> None:
+        s_sum = [str(n) for n in ipaddress.summarize_address_range(ipaddress.IPv4Address("192.0.2.0"), ipaddress.IPv4Address("192.0.2.130"))]
+        c_sum = [str(n) for n in fip.summarize_address_range(fip.IPv4Address("192.0.2.0"), fip.IPv4Address("192.0.2.130"))]
+        self.assertEqual(c_sum, s_sum)
+
+        raw_nets = ["192.0.2.0/25", "192.0.2.128/26", "192.0.2.192/26", "10.0.0.0/24", "10.0.1.0/24", "10.0.1.128/25"]
+        s_col = [str(n) for n in ipaddress.collapse_addresses([ipaddress.IPv4Network(x) for x in raw_nets])]
+        c_col = [str(n) for n in fip.collapse_addresses([fip.IPv4Network(x) for x in raw_nets])]
+        self.assertEqual(c_col, s_col)
+
+        self.assertTrue(fip.is_ipv4_address("10.0.0.1"))
+        self.assertFalse(fip.is_ipv4_address("192.168.1.256"))
+        self.assertFalse(fip.is_ipv4_address("01.2.3.4"))
+        self.assertEqual(fip.dotted_netmask(24), "255.255.255.0")
+        self.assertTrue(fip.address_in_network("192.168.1.42", "192.168.1.0/24"))
+        self.assertFalse(fip.address_in_network("8.8.8.8", "192.168.1.0/24"))
+        self.assertTrue(fip.is_valid_cidr("10.0.0.0/8"))
+        self.assertFalse(fip.is_valid_cidr("10.0.0.0/33"))
+        self.assertEqual(fip.batch_is_private(["10.0.0.1", "8.8.8.8", "192.168.1.1"]), [True, False, True])
+
+
+if __name__ == "__main__":
+    unittest.main()

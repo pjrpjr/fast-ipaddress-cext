@@ -1,0 +1,64 @@
+"""Zero-copy CPython C-API drop-in replacement for Python stdlib ipaddress IPv4 core."""
+
+from __future__ import annotations
+
+from typing import Any, Iterable, Iterator
+
+from fast_ipaddress._omega_cext import (
+    AddressValueError,
+    IPv4Address,
+    IPv4Network,
+    NetmaskValueError,
+    address_in_network,
+    batch_is_private,
+    collapse_addresses as _collapse_addresses,
+    dotted_netmask,
+    ip_address,
+    ip_network,
+    is_ipv4_address,
+    is_valid_cidr,
+    summarize_address_range as _summarize_address_range,
+)
+
+__version__ = "1.1.0"
+
+__all__ = [
+    "__version__",
+    "AddressValueError",
+    "IPv4Address",
+    "IPv4Network",
+    "NetmaskValueError",
+    "address_in_network",
+    "batch_is_private",
+    "collapse_addresses",
+    "dotted_netmask",
+    "ip_address",
+    "ip_network",
+    "is_ipv4_address",
+    "is_valid_cidr",
+    "patch_requests",
+    "summarize_address_range",
+]
+
+
+def collapse_addresses(addresses: Iterable[Any]) -> Iterator[IPv4Network]:
+    """Collapse a sequence of IPv4Network objects, matching stdlib ipaddress iterator semantics."""
+    return iter(_collapse_addresses(addresses))
+
+
+def summarize_address_range(first: Any, last: Any) -> Iterator[IPv4Network]:
+    """Summarize an IPv4 address range into minimal CIDR blocks, matching stdlib ipaddress."""
+    return iter(_summarize_address_range(first, last))
+
+
+def patch_requests() -> bool:
+    """Install zero-copy C-API drop-ins into requests.utils when `requests` is installed."""
+    try:
+        import requests.utils as req_u  # type: ignore[import-untyped]
+    except ImportError:
+        return False
+    req_u.is_ipv4_address = is_ipv4_address
+    req_u.dotted_netmask = dotted_netmask
+    req_u.address_in_network = address_in_network
+    req_u.is_valid_cidr = is_valid_cidr
+    return True

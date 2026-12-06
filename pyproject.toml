@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fast-ipaddress-cext"
+version = "1.1.0"
+description = "Zero-copy CPython C-API drop-in replacement for Python stdlib ipaddress IPv4 core & requests/urllib3 CIDR hot-paths (29x-70x faster, 0 semantic divergence)."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [{name = "pjrpjr"}]
+keywords = ["ipaddress", "ipv4", "cidr", "cpython", "c-extension", "networking", "requests", "urllib3"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Programming Language :: C",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet",
+    "Topic :: System :: Networking",
+]
+
+[project.urls]
+Homepage = "https://github.com/pjrpjr/fast-ipaddress-cext"
+Repository = "https://github.com/pjrpjr/fast-ipaddress-cext"
+Issues = "https://github.com/pjrpjr/fast-ipaddress-cext/issues"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
