@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fast-ipaddress-cext"
-version = "1.3.1"
+version = "1.3.2"
 description = "Zero-copy CPython C-API dual-stack IPv4 & IPv6 drop-in + DIR-16 Longest-Prefix-Match routing tables (IPv4PrefixTable & IPv6PrefixTable) & requests/urllib3 CIDR hot-paths (0 runtime deps, 0 semantic divergence)."
 readme = "README.md"
 license = {text = "MIT"}

@@ -35,6 +35,7 @@ static CIDR6Rule g_v6_multicast = {{0xFF00000000000000ULL, 0ULL}, {0xFF000000000
 
 static int g_v6_fmt_ipv4_mapped = 0;
 static int g_v6_v4mapped_priv_delegates = 0;
+static int g_v6_v4mapped_glob_delegates = 0;
 static int g_v6_v4mapped_prop_delegates = 0;
 static int g_v6_addr_hash_is_tuple = 1;
 static int g_v6_net_hash_is_tuple = 1;
@@ -364,7 +365,7 @@ static int addr6_is_private(U128 ip) {
 }
 
 static int addr6_is_global(U128 ip) {
-    if (g_v6_v4mapped_priv_delegates && u128_is_v4mapped(ip)) {
+    if (g_v6_v4mapped_glob_delegates && u128_is_v4mapped(ip)) {
         return addr_is_global_u32((uint32_t)(ip.lo & 0xFFFFFFFFULL));
     }
     return !addr6_is_private(ip);
@@ -1856,6 +1857,24 @@ static int init_v6_constants_from_stdlib(void) {
             }
         }
         g_v6_v4mapped_priv_delegates = (priv_is_priv == 1 && pub_is_priv == 0) ? 1 : 0;
+
+        PyObject *pcg_arg = PyUnicode_FromString("::ffff:100.64.0.1");
+        if (pcg_arg) {
+            PyObject *pcg = PyObject_CallOneArg(v6addr_cls, pcg_arg);
+            Py_DECREF(pcg_arg);
+            if (pcg) {
+                PyObject *pcg_g = PyObject_GetAttrString(pcg, "is_global");
+                if (pcg_g) {
+                    g_v6_v4mapped_glob_delegates = (PyObject_IsTrue(pcg_g) == 0) ? 1 : 0;
+                    Py_DECREF(pcg_g);
+                } else {
+                    PyErr_Clear();
+                }
+                Py_DECREF(pcg);
+            } else {
+                PyErr_Clear();
+            }
+        }
 
         PyObject *plb_arg = PyUnicode_FromString("::ffff:127.0.0.1");
         if (plb_arg) {

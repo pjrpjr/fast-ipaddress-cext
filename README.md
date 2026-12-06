@@ -58,7 +58,7 @@ python3 benchmarks/bench_ipv6_lpm_vs_sota.py
 Install from source (requires C99 compiler) or directly from prebuilt GitHub Release wheels (`.whl` attached for Linux x86_64 & macOS ARM64 Python 3.10–3.13):
 
 ```bash
-pip install git+https://github.com/pjrpjr/fast-ipaddress-cext.git@v1.3.1
+pip install git+https://github.com/pjrpjr/fast-ipaddress-cext.git@v1.3.2
 ```
 
 ## Usage
