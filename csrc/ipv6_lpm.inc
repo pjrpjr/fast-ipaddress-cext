@@ -34,7 +34,8 @@ static CIDR6Rule g_v6_sitelocal = {{0xFEC0000000000000ULL, 0ULL}, {0xFFC00000000
 static CIDR6Rule g_v6_multicast = {{0xFF00000000000000ULL, 0ULL}, {0xFF00000000000000ULL, 0ULL}};
 
 static int g_v6_fmt_ipv4_mapped = 0;
-static int g_v6_v4mapped_delegates = 0;
+static int g_v6_v4mapped_priv_delegates = 0;
+static int g_v6_v4mapped_prop_delegates = 0;
 static int g_v6_addr_hash_is_tuple = 1;
 static int g_v6_net_hash_is_tuple = 1;
 
@@ -345,7 +346,7 @@ static U128 u128_from_bytes16(const unsigned char *b) {
 }
 
 static int addr6_is_private(U128 ip) {
-    if (g_v6_v4mapped_delegates && u128_is_v4mapped(ip)) {
+    if (g_v6_v4mapped_priv_delegates && u128_is_v4mapped(ip)) {
         return addr_is_private_u32((uint32_t)(ip.lo & 0xFFFFFFFFULL));
     }
     int matched = 0;
@@ -363,14 +364,14 @@ static int addr6_is_private(U128 ip) {
 }
 
 static int addr6_is_global(U128 ip) {
-    if (g_v6_v4mapped_delegates && u128_is_v4mapped(ip)) {
+    if (g_v6_v4mapped_priv_delegates && u128_is_v4mapped(ip)) {
         return addr_is_global_u32((uint32_t)(ip.lo & 0xFFFFFFFFULL));
     }
     return !addr6_is_private(ip);
 }
 
 static int addr6_is_reserved(U128 ip) {
-    if (g_v6_v4mapped_delegates && u128_is_v4mapped(ip)) {
+    if (g_v6_v4mapped_prop_delegates && u128_is_v4mapped(ip)) {
         uint32_t v4 = (uint32_t)(ip.lo & 0xFFFFFFFFULL);
         return (v4 & g_reserved.mask) == g_reserved.net;
     }
@@ -381,7 +382,7 @@ static int addr6_is_reserved(U128 ip) {
 }
 
 static int addr6_is_loopback(U128 ip) {
-    if (g_v6_v4mapped_delegates && u128_is_v4mapped(ip)) {
+    if (g_v6_v4mapped_prop_delegates && u128_is_v4mapped(ip)) {
         uint32_t v4 = (uint32_t)(ip.lo & 0xFFFFFFFFULL);
         return (v4 & g_loopback.mask) == g_loopback.net;
     }
@@ -389,7 +390,7 @@ static int addr6_is_loopback(U128 ip) {
 }
 
 static int addr6_is_unspecified(U128 ip) {
-    if (g_v6_v4mapped_delegates && u128_is_v4mapped(ip)) {
+    if (g_v6_v4mapped_prop_delegates && u128_is_v4mapped(ip)) {
         uint32_t v4 = (uint32_t)(ip.lo & 0xFFFFFFFFULL);
         return v4 == g_unspecified;
     }
@@ -397,7 +398,7 @@ static int addr6_is_unspecified(U128 ip) {
 }
 
 static int addr6_is_link_local(U128 ip) {
-    if (g_v6_v4mapped_delegates && u128_is_v4mapped(ip)) {
+    if (g_v6_v4mapped_prop_delegates && u128_is_v4mapped(ip)) {
         uint32_t v4 = (uint32_t)(ip.lo & 0xFFFFFFFFULL);
         return (v4 & g_linklocal.mask) == g_linklocal.net;
     }
@@ -405,7 +406,7 @@ static int addr6_is_link_local(U128 ip) {
 }
 
 static int addr6_is_multicast(U128 ip) {
-    if (g_v6_v4mapped_delegates && u128_is_v4mapped(ip)) {
+    if (g_v6_v4mapped_prop_delegates && u128_is_v4mapped(ip)) {
         uint32_t v4 = (uint32_t)(ip.lo & 0xFFFFFFFFULL);
         return (v4 & g_multicast.mask) == g_multicast.net;
     }
@@ -1811,6 +1812,7 @@ static int init_v6_constants_from_stdlib(void) {
                 PyErr_Clear();
             }
         }
+        int pub_is_priv = -1, priv_is_priv = -1;
         PyObject *pm_arg = PyUnicode_FromString("::ffff:8.8.8.8");
         if (pm_arg) {
             PyObject *pm = PyObject_CallOneArg(v6addr_cls, pm_arg);
@@ -1826,12 +1828,48 @@ static int init_v6_constants_from_stdlib(void) {
                 }
                 PyObject *pm_priv = PyObject_GetAttrString(pm, "is_private");
                 if (pm_priv) {
-                    g_v6_v4mapped_delegates = (PyObject_IsTrue(pm_priv) == 0) ? 1 : 0;
+                    pub_is_priv = PyObject_IsTrue(pm_priv);
                     Py_DECREF(pm_priv);
                 } else {
                     PyErr_Clear();
                 }
                 Py_DECREF(pm);
+            } else {
+                PyErr_Clear();
+            }
+        }
+        PyObject *p10_arg = PyUnicode_FromString("::ffff:10.0.0.1");
+        if (p10_arg) {
+            PyObject *p10 = PyObject_CallOneArg(v6addr_cls, p10_arg);
+            Py_DECREF(p10_arg);
+            if (p10) {
+                PyObject *p10_priv = PyObject_GetAttrString(p10, "is_private");
+                if (p10_priv) {
+                    priv_is_priv = PyObject_IsTrue(p10_priv);
+                    Py_DECREF(p10_priv);
+                } else {
+                    PyErr_Clear();
+                }
+                Py_DECREF(p10);
+            } else {
+                PyErr_Clear();
+            }
+        }
+        g_v6_v4mapped_priv_delegates = (priv_is_priv == 1 && pub_is_priv == 0) ? 1 : 0;
+
+        PyObject *plb_arg = PyUnicode_FromString("::ffff:127.0.0.1");
+        if (plb_arg) {
+            PyObject *plb = PyObject_CallOneArg(v6addr_cls, plb_arg);
+            Py_DECREF(plb_arg);
+            if (plb) {
+                PyObject *plb_v = PyObject_GetAttrString(plb, "is_loopback");
+                if (plb_v) {
+                    g_v6_v4mapped_prop_delegates = (PyObject_IsTrue(plb_v) == 1) ? 1 : 0;
+                    Py_DECREF(plb_v);
+                } else {
+                    PyErr_Clear();
+                }
+                Py_DECREF(plb);
             } else {
                 PyErr_Clear();
             }

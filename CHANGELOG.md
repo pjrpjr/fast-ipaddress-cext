@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.1 - 2026-12-07
+
+- Hardened import-time IPv4-mapped IPv6 (`::ffff:0:0/96`) property delegation probing with a two-point probe (`::ffff:10.0.0.1` vs `::ffff:8.8.8.8` + `::ffff:127.0.0.1.is_loopback`) achieving 0-divergence parity across pre-CVE-2024-4032 (Python `3.10.11`, `3.11.9`) and post-CVE-2024-4032 (`3.10.15+`, `3.11.10+`, `3.12+`, `3.13+`, `3.15+`) interpreters (9/9 GitHub Actions CI green).
+
 ## 1.3.0 - 2026-12-07
 
 - Added full **dual-stack IPv6 C99 CPython C-API core** (`csrc/ipv6_lpm.inc`, zero runtime deps, `-O3 -Wall -Werror` clean across GCC & Clang):
