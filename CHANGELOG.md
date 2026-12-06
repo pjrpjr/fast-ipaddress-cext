@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.1.2 (2026-12-07)
+- Replaced compile-time `PY_VERSION_HEX` branching in `IPv4Network.__hash__` with a one-time runtime stdlib probe (`hash(ipaddress.IPv4Network("0.0.0.0/0"))`) at module import, guaranteeing exact hash parity across all CPython 3.10–3.15 patch releases regardless of tuple-hash backports.
+
 ## v1.1.1 (2026-12-06)
 - Fixed `IPv4Network.__hash__` parity on CPython 3.10 and 3.11 (`hash(network_address ^ netmask)` pre-3.12 vs `hash((network_address, netmask))` on 3.12+), caught via cross-version GitHub Actions CI matrix.
 

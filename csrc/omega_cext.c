@@ -10,6 +10,7 @@
 
 static PyObject *g_addr_val_err = NULL;
 static PyObject *g_netmask_val_err = NULL;
+static int g_net_hash_is_tuple = 1;
 
 typedef struct {
     uint32_t net;
@@ -642,13 +643,13 @@ static PyObject *net_repr(PyObject *self_obj) {
 
 static Py_hash_t net_hash(PyObject *self_obj) {
     FastIPv4NetObject *self = (FastIPv4NetObject *)self_obj;
-#if PY_VERSION_HEX < 0x030C0000
-    PyObject *v = PyLong_FromUnsignedLong((unsigned long)(self->net_ip ^ self->netmask));
-    if (!v) return -1;
-    Py_hash_t h = PyObject_Hash(v);
-    Py_DECREF(v);
-    return h;
-#else
+    if (!g_net_hash_is_tuple) {
+        PyObject *v = PyLong_FromUnsignedLong((unsigned long)(self->net_ip ^ self->netmask));
+        if (!v) return -1;
+        Py_hash_t h = PyObject_Hash(v);
+        Py_DECREF(v);
+        return h;
+    }
     PyObject *a = PyLong_FromUnsignedLong((unsigned long)self->net_ip);
     PyObject *b = PyLong_FromUnsignedLong((unsigned long)self->netmask);
     if (!a || !b) {
@@ -665,7 +666,6 @@ static Py_hash_t net_hash(PyObject *self_obj) {
     Py_hash_t h = PyObject_Hash(tup);
     Py_DECREF(tup);
     return h;
-#endif
 }
 
 static int net_contains(PyObject *self_obj, PyObject *other) {
@@ -1122,6 +1122,28 @@ static int init_constants_from_stdlib(void) {
     if (!mod) return -1;
     g_addr_val_err = PyObject_GetAttrString(mod, "AddressValueError");
     g_netmask_val_err = PyObject_GetAttrString(mod, "NetmaskValueError");
+    PyObject *ipv4net_cls = PyObject_GetAttrString(mod, "IPv4Network");
+    if (ipv4net_cls) {
+        PyObject *probe_arg = PyUnicode_FromString("0.0.0.0/0");
+        if (probe_arg) {
+            PyObject *probe_net = PyObject_CallOneArg(ipv4net_cls, probe_arg);
+            Py_DECREF(probe_arg);
+            if (probe_net) {
+                Py_hash_t h_probe = PyObject_Hash(probe_net);
+                Py_DECREF(probe_net);
+                if (h_probe != -1) {
+                    g_net_hash_is_tuple = (h_probe == 0) ? 0 : 1;
+                } else {
+                    PyErr_Clear();
+                }
+            } else {
+                PyErr_Clear();
+            }
+        }
+        Py_DECREF(ipv4net_cls);
+    } else {
+        PyErr_Clear();
+    }
     PyObject *consts = PyObject_GetAttrString(mod, "_IPv4Constants");
     Py_DECREF(mod);
     if (!g_addr_val_err || !g_netmask_val_err || !consts) {
