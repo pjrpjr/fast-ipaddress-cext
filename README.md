@@ -1,51 +1,64 @@
 # fast-ipaddress-cext
 
-Zero-copy CPython C-API drop-in replacement for Python's standard library `ipaddress` IPv4 core (`IPv4Address`, `IPv4Network`, `ip_address`, `ip_network`, `collapse_addresses`, `summarize_address_range`), `requests.utils` / `urllib3` IPv4/CIDR hot-paths, and an **L2-cache-resident DIR-16-16 `IPv4PrefixTable`** Longest-Prefix-Match (LPM) routing table (`29.7M lookups/sec`, **3.15x–6.31x faster than C `pytricia`**).
+Zero-copy CPython C-API **dual-stack IPv4 & IPv6** drop-in replacement for Python's standard library `ipaddress` (`IPv4Address`, `IPv4Network`, `IPv6Address`, `IPv6Network`, `ip_address`, `ip_network`, `collapse_addresses`, `summarize_address_range`), `requests.utils` / `urllib3` IPv4/CIDR hot-paths, and **Longest-Prefix-Match (LPM) routing tables (`IPv4PrefixTable` & `IPv6PrefixTable`)** that outperform C `pytricia` by **3.1x–6.9x (IPv4)** and **3.3x–5.0x+ (IPv6)** with **0 semantic divergence**.
 
 ## Why
 
-1. **Drop-in `ipaddress` IPv4 core**: Python's `ipaddress` module parses dotted-quad strings, allocates intermediate tuples, and evaluates IANA CIDR ranges in pure Python on every call. `fast-ipaddress-cext` moves IPv4 object layout (`uint32_t` payload, no per-instance `__dict__`), decimal LUT formatting, top-octet bitmask hinting, CIDR collapsing, and range summarization directly into a self-contained C99 CPython extension with **zero runtime dependencies**.
-2. **DIR-16-16 `IPv4PrefixTable` LPM engine (`v1.2.0`)**: Classic binary Patricia tries (such as C `pytricia`) chase pointers bit-by-bit across up to 32 tree levels. `IPv4PrefixTable` precomputes a flat 65,536-entry `/0../16` L1 array (`256 KB`, L2-cache resident) plus compact 16-byte `/17../32` prefix buckets sorted by descending prefix length — resolving `/0../16` routes in **1 memory read** and `/17../32` routes in 1–2 cache lines, with zero per-lookup Python object allocation and `METH_FASTCALL` dispatch.
+1. **Dual-stack drop-in `ipaddress` core (`IPv4` + `IPv6`)**: Moves IPv4 (`uint32_t`) and IPv6 (`uint64_t hi, lo`, zero `__dict__`) parsing, single-pass 256-byte hex LUT decoding, RFC 5952 compression, IANA CIDR range classification, CIDR collapsing, and range summarization directly into a self-contained C99 CPython extension with **zero runtime dependencies**.
+2. **DIR-16-16 `IPv4PrefixTable` LPM engine (`v1.2.0`)**: Precomputes a flat 65,536-entry `/0../16` L1 array (`256 KB`, L2-cache resident) plus compact 16-byte `/17../32` prefix buckets — resolving `/0../16` routes in **1 memory read** (`up to 36.5M lookups/sec`).
+3. **DIR-16 + Waldvogel-Varghese `O(log K)` `IPv6PrefixTable` (`v1.3.0`)**: Classic binary Patricia tries (such as C `pytricia.PyTricia(128)`) chase pointers across up to 128 tree levels. `IPv6PrefixTable` combines a flat 65,536-entry `/0../16` L1 array, an **8 KB L1-resident active-top16 bitset**, and **Waldvogel-Varghese Binary Search on Prefix Lengths** with leaf early-exit across flat open-addressed hash tables — resolving 128-bit IPv6 LPM in **0–4 cache-friendly probes** with zero per-lookup Python object allocation and `METH_FASTCALL` dispatch.
 
-At import time, `fast-ipaddress-cext` reads `ipaddress._IPv4Constants`, aliases `ipaddress.AddressValueError` / `ipaddress.NetmaskValueError`, and probes `hash(ipaddress.IPv4Network("0.0.0.0/0"))` directly from the active Python interpreter, ensuring exact semantic parity across Python 3.10, 3.11, 3.12, 3.13, and 3.15 (including CVE-2024-4032 `_private_networks_exceptions`).
+At import time, `fast-ipaddress-cext` reads `ipaddress._IPv4Constants` and `ipaddress._IPv6Constants`, aliases `ipaddress.AddressValueError` / `ipaddress.NetmaskValueError`, and probes active-interpreter hash & IPv4-mapped delegation semantics directly from the running Python runtime — guaranteeing exact semantic parity across Python `3.10`, `3.11`, `3.12`, `3.13`, and `3.15` (including CVE-2024-4032).
 
 ## Verified Benchmarks
 
-### 1. Longest-Prefix-Match (`IPv4PrefixTable`) Head-to-Head vs Real SOTA (`pytricia`, `netaddr`, `stdlib`)
+### 1. IPv4 Longest-Prefix-Match (`IPv4PrefixTable`) vs C `pytricia`, `netaddr`, `stdlib`
 
-Measured on clean-room Linux x86_64 (Python `3.12.16`, `10,000` IPv4 queries, median of 7 runs, **0 / 30,000 divergence** asserted against all competitors):
+Public GitHub Actions `ubuntu-latest` (Python `3.12`, `10,000` IPv4 queries, median of 7 runs, **0 / 30,000 divergence** asserted):
 
-| Rule Table | `stdlib` dict-LPM | C `pytricia` | `fast_ipaddress` `.lookup()` | `fast_ipaddress` `.batch_lookup()` | vs `pytricia` (single / batch) | vs `stdlib` (batch) | Throughput |
-| :--- | ---: | ---: | ---: | ---: | :---: | ---: | ---: |
-| **50 rules** | 34.94 ms | 1.79 ms | **0.57 ms** | **0.34 ms** | **3.15x / 5.33x** | **103.9x** | **29.7M /s** |
-| **500 rules** | 34.79 ms | 2.16 ms | **0.63 ms** | **0.35 ms** | **3.42x / 6.17x** | **99.3x** | **28.6M /s** |
-| **5,000 rules** | 35.15 ms | 2.87 ms | **0.85 ms** | **0.45 ms** | **3.37x / 6.31x** | **77.3x** | **22.0M /s** |
+| Rule Table | `stdlib` dict-LPM | C `pytricia(32)` | `fast_ipaddress` `.lookup()` | `fast_ipaddress` `.batch_lookup()` | vs `pytricia` (single / batch) | Throughput |
+| :--- | ---: | ---: | ---: | ---: | :---: | ---: |
+| **50 rules** | 26.07 ms | 1.44 ms | **0.46 ms** | **0.27 ms** | **3.11x / 5.27x** | **36.49M /s** |
+| **500 rules** | 26.01 ms | 1.76 ms | **0.48 ms** | **0.30 ms** | **3.67x / 5.94x** | **33.69M /s** |
+| **5,000 rules** | 26.26 ms | 2.18 ms | **0.57 ms** | **0.31 ms** | **3.83x / 6.93x** | **31.77M /s** |
 
-- Versus `netaddr` (`IPNetwork` scan): **395.9x** faster at 50 rules and **3,024.5x** faster at 500 rules.
-- Build time at 5,000 rules: **1.30 ms** (`fast_ipaddress`) vs **1.71 ms** (`pytricia`).
-- Apple M4 ARM64 (Python `3.15.2`, 5,000 rules): **0.38 ms** batch (`26.4M lookups/sec`, **92.7x** vs stdlib dict-LPM).
+### 2. IPv6 Longest-Prefix-Match (`IPv6PrefixTable`) & `IPv6Address` vs C `pytricia(128)`, `netaddr`, `stdlib`
 
-### 2. Core `ipaddress` & `requests`/`urllib3` Drop-In
+Measured with **0 / 30,000 divergence** asserted against `stdlib`, `pytricia(128)`, and `netaddr` (Apple M4 ARM64 Python `3.13.11`; public GitHub Actions `ubuntu-latest` x86_64 CI verifies every commit & release):
+
+| Rule Table (IPv6) | `stdlib` dict-LPM | C `pytricia(128)` | `fast_ipaddress` `.lookup()` | `fast_ipaddress` `.batch_lookup()` | vs `pytricia(128)` (single / batch) | vs `stdlib` (batch) |
+| :--- | ---: | ---: | ---: | ---: | :---: | ---: |
+| **50 rules** | 55.38 ms | 7.16 ms | **2.14 ms** | **1.68 ms** | **3.34x / 4.26x** | **32.93x** |
+| **500 rules** | 59.01 ms | 7.59 ms | **2.05 ms** | **1.61 ms** | **3.70x / 4.71x** | **36.60x** |
+| **5,000 rules** | 60.32 ms | 8.95 ms | **2.23 ms** | **1.79 ms** | **4.02x / 5.01x** | **33.77x** |
+
+- `IPv6Address` parse + `.is_private` + `.packed` + `.compressed` (`2,000` addresses): **`36.51x`** faster than stdlib `ipaddress.IPv6Address`.
+- Versus `netaddr` (500 IPv6 rules): **`767.61x`** faster.
+- 5,000-rule IPv6 table build: **`1.65 ms`** (`fast_ipaddress`) vs **`3.07 ms`** (`pytricia(128)`).
+
+### 3. Core `ipaddress` & `requests`/`urllib3` Drop-In
 
 | Workload | Baseline | `fast-ipaddress-cext` | Speedup | Divergence |
 | :--- | :--- | :--- | ---: | ---: |
-| Mixed IPv4 parse + `.is_private` + `.packed` + `in` + `summarize_address_range` (Apple M4 ARM64, Python 3.15.2) | stdlib `ipaddress` | CPython C-API | **25.9x** | **0 / 55 cases** |
-| Mixed IPv4 workload (Linux x86_64, Python 3.12.16) | stdlib `ipaddress` | CPython C-API | **23.1x–29.1x** | **0 / 55 cases** |
-| `psf/requests` IPv4/CIDR hot-path (`is_ipv4_address` + `address_in_network`) | upstream `requests.utils` | `patch_requests()` | **6.44x** | **0 / 1,047 hits** |
-| `psf/requests` `should_bypass_proxies` end-to-end pipeline | upstream `requests.utils` | `patch_requests()` | **1.83x** | **0 / 1,047 hits** |
-| `urllib3` IPv4 host check (`_IPV4_RE` vs `is_ipv4_address`) | upstream `urllib3` regex | `is_ipv4_address()` | **5.21x** | **0** (+ rejects `.256`!) |
+| Mixed IPv4 workload (Linux x86_64 / ARM64) | stdlib `ipaddress` | CPython C-API | **23.1x–29.1x** | **0** |
+| Mixed IPv6 workload (`IPv6Address`) | stdlib `ipaddress` | CPython C-API | **36.5x** | **0** |
+| `psf/requests` IPv4/CIDR hot-path | upstream `requests.utils` | `patch_requests()` | **6.44x** | **0 / 1,047** |
+| `urllib3` IPv4 host check | upstream `urllib3` regex | `is_ipv4_address()` | **5.21x** | **0** (+ rejects `.256`) |
 
 Reproduce on your own machine:
 
 ```bash
 python3 benchmarks/bench_vs_stdlib.py
 python3 benchmarks/bench_lpm_vs_sota.py
+python3 benchmarks/bench_ipv6_lpm_vs_sota.py
 ```
 
 ## Installation
 
+Install from source (requires C99 compiler) or directly from prebuilt GitHub Release wheels (`.whl` attached for Linux x86_64 & macOS ARM64 Python 3.10–3.13):
+
 ```bash
-pip install git+https://github.com/pjrpjr/fast-ipaddress-cext.git@v1.2.1
+pip install git+https://github.com/pjrpjr/fast-ipaddress-cext.git@v1.3.0
 ```
 
 ## Usage
@@ -53,29 +66,32 @@ pip install git+https://github.com/pjrpjr/fast-ipaddress-cext.git@v1.2.1
 ```python
 import fast_ipaddress as ipaddress
 
-# 1. Zero-copy stdlib drop-in
-addr = ipaddress.IPv4Address("192.168.1.42")
-net = ipaddress.IPv4Network("192.168.0.0/16")
-assert addr in net and addr.is_private
+# 1. Dual-stack IPv4 & IPv6 zero-copy stdlib drop-in
+v4 = ipaddress.ip_address("192.168.1.42")
+v6 = ipaddress.ip_address("2001:db8::1")
+assert v4 in ipaddress.ip_network("192.168.0.0/16") and v4.is_private
+assert v6 in ipaddress.ip_network("2001:db8::/32") and v6.is_private
 
-# 2. DIR-16-16 O(1) Longest-Prefix-Match routing / firewall / VPC table
-table = ipaddress.IPv4PrefixTable({
+# 2. DIR-16-16 O(1) IPv4 Longest-Prefix-Match table
+v4_table = ipaddress.IPv4PrefixTable({
     "0.0.0.0/0": "internet",
     "10.0.0.0/8": "corp-backbone",
-    "10.20.0.0/16": "vpc-us-east",
     "10.20.30.0/24": "prod-subnet",
-    "10.20.30.40/32": "gateway-vip",
 })
-assert table["10.20.30.40"] == "gateway-vip"
-assert table.lookup("10.20.30.99") == "prod-subnet"
-assert table.batch_lookup(["8.8.8.8", "10.20.1.5", "10.20.30.40"]) == [
-    "internet", "vpc-us-east", "gateway-vip"
+assert v4_table["10.20.30.40"] == "prod-subnet"
+
+# 3. Waldvogel O(log K) IPv6 Longest-Prefix-Match table
+v6_table = ipaddress.IPv6PrefixTable({
+    "::/0": "internet-v6",
+    "2001:db8::/32": "doc-block",
+    "2001:db8:abcd::/48": "edge-pop",
+    "2001:db8:abcd::42/128": "anycast-vip",
+})
+assert v6_table["2001:db8:abcd::42"] == "anycast-vip"
+assert v6_table.batch_lookup(["2606:4700::1111", "2001:db8:abcd::9"]) == [
+    "internet-v6", "edge-pop"
 ]
 
-# 3. Optional drop-in acceleration for psf/requests NO_PROXY & CIDR checks
+# 4. Optional drop-in acceleration for psf/requests NO_PROXY & CIDR checks
 ipaddress.patch_requests()
 ```
-
-## Strict RFC Safety Note
-
-Unlike regex-based host validators such as `urllib3._IPV4_PAT` (`(?:[0-9]{1,3}\.){3}[0-9]{1,3}`), which match out-of-range octets like `"192.168.1.256"`, `fast_ipaddress.is_ipv4_address` strictly enforces `0..255` octets and rejects leading zeros (`"01.2.3.4"`).

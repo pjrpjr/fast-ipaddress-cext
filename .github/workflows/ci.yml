@@ -19,18 +19,25 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install build tooling and package (-Wall -Werror)
+      - name: Build wheel and install package (-O3 -Wall -Werror)
         env:
           CFLAGS: "-O3 -Wall -Werror"
         run: |
           python -m pip install --upgrade pip setuptools wheel
-          python -m pip install --no-build-isolation .
-      - name: Run differential parity and IPv4PrefixTable LPM tests
+          python -m pip wheel --no-deps --no-build-isolation . -w dist
+          python -m pip install --no-deps dist/*.whl
+      - name: Upload built wheel artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}-py${{ matrix.python-version }}
+          path: dist/*.whl
+      - name: Run full dual-stack IPv4 + IPv6 parity and LPM tests
         run: python -m unittest discover -s tests -v
-      - name: Run reproducible stdlib and LPM benchmarks
+      - name: Run reproducible stdlib and dual-stack LPM benchmarks
         run: |
           python benchmarks/bench_vs_stdlib.py
           python benchmarks/bench_lpm_vs_sota.py
+          python benchmarks/bench_ipv6_lpm_vs_sota.py
 
   head-to-head-sota:
     runs-on: ubuntu-latest
@@ -47,5 +54,7 @@ jobs:
         env:
           CFLAGS: "-O3 -Wall -Werror"
         run: python -m pip install --no-build-isolation .
-      - name: Run public head-to-head LPM SOTA benchmark (0 divergence asserted)
-        run: python benchmarks/bench_lpm_vs_sota.py
+      - name: Run public head-to-head IPv4 + IPv6 LPM SOTA benchmarks (0 divergence asserted)
+        run: |
+          python benchmarks/bench_lpm_vs_sota.py
+          python benchmarks/bench_ipv6_lpm_vs_sota.py

@@ -1,4 +1,4 @@
-"""Zero-copy CPython C-API drop-in replacement for Python stdlib ipaddress IPv4 core."""
+"""Zero-copy CPython C-API dual-stack IPv4/IPv6 drop-in & Longest-Prefix-Match engine."""
 
 from __future__ import annotations
 
@@ -9,6 +9,9 @@ from fast_ipaddress._omega_cext import (
     IPv4Address,
     IPv4Network,
     IPv4PrefixTable,
+    IPv6Address,
+    IPv6Network,
+    IPv6PrefixTable,
     NetmaskValueError,
     address_in_network,
     batch_is_private,
@@ -17,12 +20,13 @@ from fast_ipaddress._omega_cext import (
     ip_address,
     ip_network,
     is_ipv4_address,
+    is_ipv6_address,
     is_valid_cidr,
     lpm_batch,
     summarize_address_range as _summarize_address_range,
 )
 
-__version__ = "1.2.1"
+__version__ = "1.3.0"
 
 __all__ = [
     "__version__",
@@ -30,6 +34,9 @@ __all__ = [
     "IPv4Address",
     "IPv4Network",
     "IPv4PrefixTable",
+    "IPv6Address",
+    "IPv6Network",
+    "IPv6PrefixTable",
     "NetmaskValueError",
     "address_in_network",
     "batch_is_private",
@@ -38,6 +45,7 @@ __all__ = [
     "ip_address",
     "ip_network",
     "is_ipv4_address",
+    "is_ipv6_address",
     "is_valid_cidr",
     "lpm_batch",
     "patch_requests",

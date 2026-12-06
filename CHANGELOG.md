@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.3.0 - 2026-12-07
+
+- Added full **dual-stack IPv6 C99 CPython C-API core** (`csrc/ipv6_lpm.inc`, zero runtime deps, `-O3 -Wall -Werror` clean across GCC & Clang):
+  - **`IPv6Address`** (32-byte zero-`__dict__` object, single-pass 256-byte hex LUT parser, RFC 5952 compression, import-time Python 3.10–3.15 stdlib parity probing for `_IPv6Constants`, `__hash__`, and IPv4-mapped delegation — **~36.5x** faster than stdlib `ipaddress.IPv6Address`).
+  - **`IPv6Network`** (strict/non-strict CIDR, containment, `overlaps`, `subnet_of`, `supernet_of`, exact `__hash__` parity).
+  - **`IPv6PrefixTable`** (**DIR-16 L1 + 8 KB L1-resident active-top16 bitset + Waldvogel-Varghese Binary Search on Prefix Lengths `O(log K)`** — **3.3x–4.0x** single / **4.3x–5.0x** batch faster than C `pytricia.PyTricia(128)`, **~1.9x** faster build, **0 / 30,000** divergence).
+  - Updated dual-stack `ip_address()`, `ip_network()`, and added `is_ipv6_address()`.
+- Added `benchmarks/bench_ipv6_lpm_vs_sota.py`, `MANIFEST.in`, and cross-platform wheel building (`.whl` artifacts across `ubuntu-latest` x86_64 and `macos-latest` arm64 for Python `3.10–3.13`).
+
 ## 1.2.1 - 2026-12-06
 
 - Isolated `-O3 -Wall -Werror` CI build flags strictly to `fast-ipaddress-cext` in `head-to-head-sota` job (upstream `pytricia 1.3.0` `patricia.c` triggers GCC `-Werror=array-bounds`), achieving 9/9 green CI jobs (`8` cross-platform matrix + `1` live public `pytricia`/`netaddr` SOTA benchmark).

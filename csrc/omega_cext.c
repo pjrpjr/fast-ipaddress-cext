@@ -844,25 +844,7 @@ static PyTypeObject FastIPv4NetType = {
     .tp_getset = net_getset,
 };
 
-/* ---- Module Functions ---- */
-static PyObject *mod_ip_address(PyObject *self, PyObject *arg) {
-    uint32_t ip = 0U;
-    if (coerce_addr_u32(arg, &ip) != 0) return NULL;
-    return make_addr_obj(ip);
-}
-
-static PyObject *mod_ip_network(PyObject *self, PyObject *args, PyObject *kwds) {
-    static char *kwlist[] = {"address", "strict", NULL};
-    PyObject *addr_obj = NULL;
-    int strict = 1;
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O|p:ip_network", kwlist, &addr_obj, &strict)) {
-        return NULL;
-    }
-    uint32_t net_ip = 0U, mask = 0U;
-    uint8_t plen = 32;
-    if (parse_network_obj(addr_obj, strict, &net_ip, &mask, &plen) != 0) return NULL;
-    return make_net_obj(net_ip, mask, plen);
-}
+/* ---- Module Functions (mod_ip_address / mod_ip_network replaced by dual-stack IPv4+IPv6 in ipv6_lpm.inc) ---- */
 
 static PyObject *mod_summarize_range(PyObject *self, PyObject *args) {
     PyObject *first_obj = NULL, *last_obj = NULL;
@@ -1790,12 +1772,15 @@ static PyObject *mod_lpm_batch(PyObject *self, PyObject *args) {
     );
 }
 
+#include "ipv6_lpm.inc"
+
 static PyMethodDef omega_methods[] = {
-    {"ip_address", mod_ip_address, METH_O, NULL},
-    {"ip_network", (PyCFunction)mod_ip_network, METH_VARARGS | METH_KEYWORDS, NULL},
+    {"ip_address", mod_ip_address_dual, METH_O, NULL},
+    {"ip_network", (PyCFunction)mod_ip_network_dual, METH_VARARGS | METH_KEYWORDS, NULL},
     {"summarize_address_range", mod_summarize_range, METH_VARARGS, NULL},
     {"collapse_addresses", mod_collapse_addresses, METH_O, NULL},
     {"is_ipv4_address", mod_is_ipv4_address, METH_O, NULL},
+    {"is_ipv6_address", mod_is_ipv6_address, METH_O, NULL},
     {"dotted_netmask", mod_dotted_netmask, METH_O, NULL},
     {"address_in_network", mod_address_in_network, METH_VARARGS, NULL},
     {"is_valid_cidr", mod_is_valid_cidr, METH_O, NULL},
@@ -1920,9 +1905,13 @@ static struct PyModuleDef omega_module = {
 PyMODINIT_FUNC PyInit__omega_cext(void) {
     init_oct_lut();
     if (init_constants_from_stdlib() != 0) return NULL;
+    if (init_v6_constants_from_stdlib() != 0) return NULL;
     if (PyType_Ready(&FastIPv4AddrType) < 0) return NULL;
     if (PyType_Ready(&FastIPv4NetType) < 0) return NULL;
     if (PyType_Ready(&FastPrefixTableType) < 0) return NULL;
+    if (PyType_Ready(&FastIPv6AddrType) < 0) return NULL;
+    if (PyType_Ready(&FastIPv6NetType) < 0) return NULL;
+    if (PyType_Ready(&FastIPv6PrefixTableType) < 0) return NULL;
     PyObject *m = PyModule_Create(&omega_module);
     if (!m) return NULL;
     Py_INCREF(&FastIPv4AddrType);
@@ -1931,6 +1920,12 @@ PyMODINIT_FUNC PyInit__omega_cext(void) {
     PyModule_AddObject(m, "IPv4Network", (PyObject *)&FastIPv4NetType);
     Py_INCREF(&FastPrefixTableType);
     PyModule_AddObject(m, "IPv4PrefixTable", (PyObject *)&FastPrefixTableType);
+    Py_INCREF(&FastIPv6AddrType);
+    PyModule_AddObject(m, "IPv6Address", (PyObject *)&FastIPv6AddrType);
+    Py_INCREF(&FastIPv6NetType);
+    PyModule_AddObject(m, "IPv6Network", (PyObject *)&FastIPv6NetType);
+    Py_INCREF(&FastIPv6PrefixTableType);
+    PyModule_AddObject(m, "IPv6PrefixTable", (PyObject *)&FastIPv6PrefixTableType);
     Py_INCREF(g_addr_val_err);
     PyModule_AddObject(m, "AddressValueError", g_addr_val_err);
     Py_INCREF(g_netmask_val_err);
