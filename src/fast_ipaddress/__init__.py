@@ -20,7 +20,7 @@ from fast_ipaddress._omega_cext import (
     summarize_address_range as _summarize_address_range,
 )
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 __all__ = [
     "__version__",

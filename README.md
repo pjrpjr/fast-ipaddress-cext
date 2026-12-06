@@ -27,7 +27,7 @@ python3 benchmarks/bench_vs_stdlib.py
 ## Installation
 
 ```bash
-pip install git+https://github.com/pjrpjr/fast-ipaddress-cext.git@v1.1.0
+pip install git+https://github.com/pjrpjr/fast-ipaddress-cext.git@v1.1.1
 ```
 
 ## Usage

@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.1.1 (2026-12-06)
+- Fixed `IPv4Network.__hash__` parity on CPython 3.10 and 3.11 (`hash(network_address ^ netmask)` pre-3.12 vs `hash((network_address, netmask))` on 3.12+), caught via cross-version GitHub Actions CI matrix.
+
 ## v1.1.0 (2026-12-06)
 - Added cross-version Python 3.10–3.15 constant loader gracefully handling optional `ipaddress._IPv4Constants._private_networks_exceptions` (Python >=3.12.4 / CVE-2024-4032).
 - Added verified `psf/requests` drop-in utilities (`is_ipv4_address`, `dotted_netmask`, `address_in_network`, `is_valid_cidr`, `patch_requests()`).

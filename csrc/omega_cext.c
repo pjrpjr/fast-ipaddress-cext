@@ -642,6 +642,13 @@ static PyObject *net_repr(PyObject *self_obj) {
 
 static Py_hash_t net_hash(PyObject *self_obj) {
     FastIPv4NetObject *self = (FastIPv4NetObject *)self_obj;
+#if PY_VERSION_HEX < 0x030C0000
+    PyObject *v = PyLong_FromUnsignedLong((unsigned long)(self->net_ip ^ self->netmask));
+    if (!v) return -1;
+    Py_hash_t h = PyObject_Hash(v);
+    Py_DECREF(v);
+    return h;
+#else
     PyObject *a = PyLong_FromUnsignedLong((unsigned long)self->net_ip);
     PyObject *b = PyLong_FromUnsignedLong((unsigned long)self->netmask);
     if (!a || !b) {
@@ -658,6 +665,7 @@ static Py_hash_t net_hash(PyObject *self_obj) {
     Py_hash_t h = PyObject_Hash(tup);
     Py_DECREF(tup);
     return h;
+#endif
 }
 
 static int net_contains(PyObject *self_obj, PyObject *other) {
