@@ -1,5 +1,6 @@
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -182,6 +183,8 @@ typedef struct {
 
 static PyTypeObject FastIPv4AddrType;
 static PyTypeObject FastIPv4NetType;
+static PyTypeObject FastIPv6AddrType;
+static PyTypeObject FastIPv6NetType;
 
 static PyObject *make_addr_obj(uint32_t ip) {
     FastIPv4AddrObject *obj = PyObject_New(FastIPv4AddrObject, &FastIPv4AddrType);
@@ -207,7 +210,11 @@ static int coerce_addr_u32(PyObject *obj, uint32_t *out) {
     if (PyUnicode_Check(obj)) {
         Py_ssize_t len = 0;
         const char *s = PyUnicode_AsUTF8AndSize(obj, &len);
-        if (!s) return -1;
+        if (!s) {
+            PyErr_Clear();
+            PyErr_Format(g_addr_val_err, "Expected 4 octets in %R", obj);
+            return -1;
+        }
         if (parse_ipv4_ascii(s, len, out) != 0) {
             PyErr_Format(g_addr_val_err, "Expected 4 octets in %R", obj);
             return -1;
@@ -234,20 +241,32 @@ static int coerce_addr_u32(PyObject *obj, uint32_t *out) {
         *out = (uint32_t)v;
         return 0;
     }
-    if (PyObject_HasAttrString(obj, "_ip") && !PyObject_HasAttrString(obj, "netmask")) {
-        PyObject *ip_attr = PyObject_GetAttrString(obj, "_ip");
-        if (!ip_attr) return -1;
-        if (PyLong_Check(ip_attr)) {
-            unsigned long long v = PyLong_AsUnsignedLongLong(ip_attr);
-            Py_DECREF(ip_attr);
-            if (!(v == (unsigned long long)-1 && PyErr_Occurred()) && v <= 0xFFFFFFFFULL) {
-                *out = (uint32_t)v;
-                return 0;
+    PyObject *ver = PyObject_GetAttrString(obj, "version");
+    if (ver) {
+        long ver_num = PyLong_AsLong(ver);
+        Py_DECREF(ver);
+        if (ver_num == -1 && PyErr_Occurred()) {
+            PyErr_Clear();
+        } else if (ver_num == 4 && !PyObject_HasAttrString(obj, "netmask")) {
+            PyObject *ip_attr = PyObject_GetAttrString(obj, "_ip");
+            if (ip_attr) {
+                if (PyLong_Check(ip_attr)) {
+                    unsigned long long v = PyLong_AsUnsignedLongLong(ip_attr);
+                    Py_DECREF(ip_attr);
+                    if (!(v == (unsigned long long)-1 && PyErr_Occurred()) && v <= 0xFFFFFFFFULL) {
+                        *out = (uint32_t)v;
+                        return 0;
+                    }
+                    if (PyErr_Occurred()) PyErr_Clear();
+                } else {
+                    Py_DECREF(ip_attr);
+                }
+            } else {
+                PyErr_Clear();
             }
-            if (PyErr_Occurred()) PyErr_Clear();
-        } else {
-            Py_DECREF(ip_attr);
         }
+    } else {
+        PyErr_Clear();
     }
     PyErr_Format(g_addr_val_err, "Unexpected IPv4 address %R", obj);
     return -1;
@@ -288,10 +307,6 @@ static int parse_prefix_or_mask(const char *rhs, Py_ssize_t rlen, uint32_t *out_
         PyErr_Format(g_netmask_val_err, "%R is not a valid netmask", err_ctx);
         return -1;
     }
-    if (rlen > 4) {
-        PyErr_Format(g_netmask_val_err, "%R is not a valid netmask", err_ctx);
-        return -1;
-    }
     uint32_t plen = 0U;
     for (Py_ssize_t k = 0; k < rlen; k++) {
         if (rhs[k] < '0' || rhs[k] > '9') {
@@ -299,10 +314,10 @@ static int parse_prefix_or_mask(const char *rhs, Py_ssize_t rlen, uint32_t *out_
             return -1;
         }
         plen = plen * 10U + (uint32_t)(rhs[k] - '0');
-    }
-    if (plen > 32U) {
-        PyErr_Format(g_netmask_val_err, "%R is not a valid netmask", err_ctx);
-        return -1;
+        if (plen > 32U) {
+            PyErr_Format(g_netmask_val_err, "%R is not a valid netmask", err_ctx);
+            return -1;
+        }
     }
     *out_plen = (uint8_t)plen;
     *out_mask = mask_from_prefix((uint8_t)plen);
@@ -318,9 +333,64 @@ static int parse_network_obj(PyObject *obj, int strict, uint32_t *out_net, uint3
         return 0;
     }
     if (PyUnicode_Check(obj)) {
+        const char *s = NULL;
         Py_ssize_t len = 0;
-        const char *s = PyUnicode_AsUTF8AndSize(obj, &len);
-        if (!s) return -1;
+        if (PyUnicode_IS_COMPACT_ASCII(obj)) {
+            s = (const char *)PyUnicode_1BYTE_DATA(obj);
+            len = PyUnicode_GET_LENGTH(obj);
+        } else {
+            Py_ssize_t ulen = PyUnicode_GET_LENGTH(obj);
+            Py_ssize_t sidx = PyUnicode_FindChar(obj, '/', 0, ulen, 1);
+            if (sidx < 0) {
+                PyErr_Format(g_addr_val_err, "Expected 4 octets in %R", obj);
+                return -1;
+            }
+            if (PyUnicode_FindChar(obj, '/', sidx + 1, ulen, 1) >= 0) {
+                PyErr_Format(g_addr_val_err, "Only one '/' permitted in %R", obj);
+                return -1;
+            }
+            PyObject *lhs_obj = PyUnicode_Substring(obj, 0, sidx);
+            PyObject *rhs_obj = PyUnicode_Substring(obj, sidx + 1, ulen);
+            if (!lhs_obj || !rhs_obj) {
+                Py_XDECREF(lhs_obj); Py_XDECREF(rhs_obj);
+                return -1;
+            }
+            uint32_t ip = 0U;
+            if (!PyUnicode_IS_COMPACT_ASCII(lhs_obj) ||
+                parse_ipv4_ascii((const char *)PyUnicode_1BYTE_DATA(lhs_obj), PyUnicode_GET_LENGTH(lhs_obj), &ip) != 0) {
+                Py_DECREF(lhs_obj); Py_DECREF(rhs_obj);
+                PyErr_Format(g_addr_val_err, "Expected 4 octets in %R", obj);
+                return -1;
+            }
+            Py_DECREF(lhs_obj);
+            if (!PyUnicode_IS_COMPACT_ASCII(rhs_obj)) {
+                Py_DECREF(rhs_obj);
+                PyErr_Format(g_netmask_val_err, "%R is not a valid netmask", obj);
+                return -1;
+            }
+            uint32_t mask = 0U;
+            uint8_t plen = 32;
+            int prc = parse_prefix_or_mask(
+                (const char *)PyUnicode_1BYTE_DATA(rhs_obj),
+                PyUnicode_GET_LENGTH(rhs_obj),
+                &mask,
+                &plen,
+                obj
+            );
+            Py_DECREF(rhs_obj);
+            if (prc != 0) return -1;
+            if ((ip & ~mask) != 0U) {
+                if (strict) {
+                    PyErr_Format(PyExc_ValueError, "%R has host bits set", obj);
+                    return -1;
+                }
+                ip &= mask;
+            }
+            *out_net = ip;
+            *out_mask = mask;
+            *out_plen = plen;
+            return 0;
+        }
         const char *slash = (const char *)memchr(s, '/', (size_t)len);
         if (!slash) {
             uint32_t ip = 0U;
@@ -363,8 +433,21 @@ static int parse_network_obj(PyObject *obj, int strict, uint32_t *out_net, uint3
         return 0;
     }
     if (PyTuple_Check(obj)) {
-        if (PyTuple_GET_SIZE(obj) != 2) {
-            PyErr_Format(g_addr_val_err, "Expected 2-tuple for IPv4Network, got %R", obj);
+        Py_ssize_t tlen = PyTuple_GET_SIZE(obj);
+        if (tlen == 0) {
+            PyErr_SetString(PyExc_IndexError, "tuple index out of range");
+            return -1;
+        }
+        if (tlen == 1) {
+            uint32_t ip = 0U;
+            if (coerce_addr_u32(PyTuple_GET_ITEM(obj, 0), &ip) != 0) return -1;
+            *out_net = ip;
+            *out_mask = 0xFFFFFFFFU;
+            *out_plen = 32;
+            return 0;
+        }
+        if (tlen != 2) {
+            PyErr_Format(PyExc_ValueError, "Expected 1- or 2-tuple for IPv4Network, got %R", obj);
             return -1;
         }
         uint32_t ip = 0U;
@@ -375,7 +458,11 @@ static int parse_network_obj(PyObject *obj, int strict, uint32_t *out_net, uint3
         if (PyUnicode_Check(pobj)) {
             Py_ssize_t rlen = 0;
             const char *rhs = PyUnicode_AsUTF8AndSize(pobj, &rlen);
-            if (!rhs) return -1;
+            if (!rhs) {
+                PyErr_Clear();
+                PyErr_Format(g_netmask_val_err, "%R is not a valid netmask", pobj);
+                return -1;
+            }
             if (parse_prefix_or_mask(rhs, rlen, &mask, &plen, pobj) != 0) return -1;
         } else if (PyLong_Check(pobj)) {
             long lv = PyLong_AsLong(pobj);
@@ -401,6 +488,37 @@ static int parse_network_obj(PyObject *obj, int strict, uint32_t *out_net, uint3
         *out_mask = mask;
         *out_plen = plen;
         return 0;
+    }
+    PyObject *ver = PyObject_GetAttrString(obj, "version");
+    if (ver) {
+        long ver_num = PyLong_AsLong(ver);
+        Py_DECREF(ver);
+        if (ver_num == -1 && PyErr_Occurred()) {
+            PyErr_Clear();
+        } else if (ver_num == 4) {
+            PyObject *na = PyObject_GetAttrString(obj, "network_address");
+            PyObject *pl = PyObject_GetAttrString(obj, "prefixlen");
+            if (na && pl) {
+                uint32_t ip = 0U;
+                long pv = PyLong_AsLong(pl);
+                int rc = coerce_addr_u32(na, &ip);
+                Py_DECREF(na); Py_DECREF(pl);
+                if (rc == 0 && !(pv == -1 && PyErr_Occurred()) && pv >= 0 && pv <= 32) {
+                    uint8_t plen = (uint8_t)pv;
+                    uint32_t mask = mask_from_prefix(plen);
+                    *out_net = ip & mask;
+                    *out_mask = mask;
+                    *out_plen = plen;
+                    return 0;
+                }
+                if (PyErr_Occurred()) PyErr_Clear();
+            } else {
+                Py_XDECREF(na); Py_XDECREF(pl);
+                if (PyErr_Occurred()) PyErr_Clear();
+            }
+        }
+    } else {
+        PyErr_Clear();
     }
     uint32_t ip = 0U;
     if (coerce_addr_u32(obj, &ip) == 0) {
@@ -669,9 +787,27 @@ static Py_hash_t net_hash(PyObject *self_obj) {
 }
 
 static int net_contains(PyObject *self_obj, PyObject *other) {
-    if (!Py_IS_TYPE(other, &FastIPv4AddrType)) return 0;
+    uint32_t ip = 0U;
+    if (Py_IS_TYPE(other, &FastIPv4AddrType)) {
+        ip = ((FastIPv4AddrObject *)other)->ip;
+    } else {
+        PyObject *ver = PyObject_GetAttrString(other, "version");
+        if (!ver) { PyErr_Clear(); return 0; }
+        long v = PyLong_AsLong(ver);
+        Py_DECREF(ver);
+        if (v != 4 || PyErr_Occurred()) { PyErr_Clear(); return 0; }
+        if (PyObject_HasAttrString(other, "prefixlen")) return 0;
+        PyObject *ip_i = PyObject_GetAttrString(other, "_ip");
+        if (!ip_i) { PyErr_Clear(); return 0; }
+        unsigned long long uv = PyLong_AsUnsignedLongLong(ip_i);
+        Py_DECREF(ip_i);
+        if ((uv == (unsigned long long)-1 && PyErr_Occurred()) || uv > 0xFFFFFFFFULL) {
+            PyErr_Clear();
+            return 0;
+        }
+        ip = (uint32_t)uv;
+    }
     FastIPv4NetObject *self = (FastIPv4NetObject *)self_obj;
-    uint32_t ip = ((FastIPv4AddrObject *)other)->ip;
     return (ip & self->netmask) == self->net_ip ? 1 : 0;
 }
 
@@ -716,36 +852,90 @@ static PyObject *net_richcmp(PyObject *a, PyObject *b, int op) {
     return PyBool_FromLong(r);
 }
 
+static int parse_v4_net_like(PyObject *other, uint32_t *out_net, uint32_t *out_mask, uint8_t *out_plen, int *out_is_v6) {
+    if (Py_IS_TYPE(other, &FastIPv4NetType)) {
+        FastIPv4NetObject *b = (FastIPv4NetObject *)other;
+        *out_net = b->net_ip;
+        *out_mask = b->netmask;
+        *out_plen = b->prefixlen;
+        *out_is_v6 = 0;
+        return 0;
+    }
+    if (Py_IS_TYPE(other, &FastIPv6NetType)) {
+        *out_is_v6 = 1;
+        return 0;
+    }
+    PyObject *ver = PyObject_GetAttrString(other, "version");
+    if (!ver) { PyErr_Clear(); return -1; }
+    long v = PyLong_AsLong(ver);
+    Py_DECREF(ver);
+    if (PyErr_Occurred()) { PyErr_Clear(); return -1; }
+    if (v == 6 && PyObject_HasAttrString(other, "prefixlen") && PyObject_HasAttrString(other, "network_address")) {
+        *out_is_v6 = 1;
+        return 0;
+    }
+    if (v == 4) {
+        PyObject *na = PyObject_GetAttrString(other, "network_address");
+        PyObject *pl = PyObject_GetAttrString(other, "prefixlen");
+        if (na && pl) {
+            uint32_t ip = 0U;
+            long pv = PyLong_AsLong(pl);
+            int rc = coerce_addr_u32(na, &ip);
+            Py_DECREF(na); Py_DECREF(pl);
+            if (rc == 0 && !(pv == -1 && PyErr_Occurred()) && pv >= 0 && pv <= 32) {
+                uint8_t plen = (uint8_t)pv;
+                uint32_t mask = mask_from_prefix(plen);
+                *out_net = ip & mask;
+                *out_mask = mask;
+                *out_plen = plen;
+                *out_is_v6 = 0;
+                return 0;
+            }
+        } else {
+            Py_XDECREF(na); Py_XDECREF(pl);
+        }
+        if (PyErr_Occurred()) PyErr_Clear();
+    }
+    return -1;
+}
+
 static PyObject *net_overlaps(PyObject *self_obj, PyObject *other) {
-    if (!Py_IS_TYPE(other, &FastIPv4NetType)) {
-        PyErr_SetString(PyExc_TypeError, "Expected IPv4Network");
+    uint32_t bnet = 0U, bmask = 0U;
+    uint8_t bplen = 0;
+    int is_v6 = 0;
+    if (parse_v4_net_like(other, &bnet, &bmask, &bplen, &is_v6) != 0) {
+        PyErr_SetString(PyExc_TypeError, "Expected IPv4Network or IPv6Network");
         return NULL;
     }
+    if (is_v6) Py_RETURN_FALSE;
     FastIPv4NetObject *a = (FastIPv4NetObject *)self_obj;
-    FastIPv4NetObject *b = (FastIPv4NetObject *)other;
-    uint32_t m = a->netmask & b->netmask;
-    return PyBool_FromLong((a->net_ip & m) == (b->net_ip & m));
+    uint32_t m = a->netmask & bmask;
+    return PyBool_FromLong((a->net_ip & m) == (bnet & m));
 }
 
 static PyObject *net_subnet_of(PyObject *self_obj, PyObject *other) {
-    if (!Py_IS_TYPE(other, &FastIPv4NetType)) {
-        PyErr_SetString(PyExc_TypeError, "Expected IPv4Network");
+    uint32_t bnet = 0U, bmask = 0U;
+    uint8_t bplen = 0;
+    int is_v6 = 0;
+    if (parse_v4_net_like(other, &bnet, &bmask, &bplen, &is_v6) != 0 || is_v6) {
+        PyErr_SetString(PyExc_TypeError, "Expected IPv4Network of the same version");
         return NULL;
     }
     FastIPv4NetObject *a = (FastIPv4NetObject *)self_obj;
-    FastIPv4NetObject *b = (FastIPv4NetObject *)other;
-    int r = (a->prefixlen >= b->prefixlen) && ((a->net_ip & b->netmask) == b->net_ip);
+    int r = (a->prefixlen >= bplen) && ((a->net_ip & bmask) == bnet);
     return PyBool_FromLong(r);
 }
 
 static PyObject *net_supernet_of(PyObject *self_obj, PyObject *other) {
-    if (!Py_IS_TYPE(other, &FastIPv4NetType)) {
-        PyErr_SetString(PyExc_TypeError, "Expected IPv4Network");
+    uint32_t bnet = 0U, bmask = 0U;
+    uint8_t bplen = 0;
+    int is_v6 = 0;
+    if (parse_v4_net_like(other, &bnet, &bmask, &bplen, &is_v6) != 0 || is_v6) {
+        PyErr_SetString(PyExc_TypeError, "Expected IPv4Network of the same version");
         return NULL;
     }
     FastIPv4NetObject *a = (FastIPv4NetObject *)self_obj;
-    FastIPv4NetObject *b = (FastIPv4NetObject *)other;
-    int r = (a->prefixlen <= b->prefixlen) && ((b->net_ip & a->netmask) == a->net_ip);
+    int r = (a->prefixlen <= bplen) && ((bnet & a->netmask) == a->net_ip);
     return PyBool_FromLong(r);
 }
 
@@ -786,15 +976,37 @@ static PyObject *net_get_with_hostmask(PyObject *s, void *c) {
     p += format_ipv4_buf(~n->netmask, buf + p);
     return PyUnicode_FromStringAndSize(buf, p);
 }
+static int net4_is_private(uint32_t net_ip, uint32_t bcast) {
+    int matched = 0;
+    for (int i = 0; i < g_n_priv_nets; i++) {
+        if ((net_ip & g_priv_nets[i].mask) == g_priv_nets[i].net &&
+            (bcast & g_priv_nets[i].mask) == g_priv_nets[i].net) {
+            matched = 1;
+            break;
+        }
+    }
+    if (!matched) return 0;
+    for (int i = 0; i < g_n_priv_exc; i++) {
+        if ((net_ip & g_priv_exc[i].mask) == g_priv_exc[i].net ||
+            (bcast & g_priv_exc[i].mask) == g_priv_exc[i].net) {
+            return 0;
+        }
+    }
+    return 1;
+}
 static PyObject *net_get_priv(PyObject *s, void *c) {
+    (void)c;
     FastIPv4NetObject *n = (FastIPv4NetObject *)s;
     uint32_t bcast = n->net_ip | (~n->netmask);
-    return PyBool_FromLong(addr_is_private_u32(n->net_ip) && addr_is_private_u32(bcast));
+    return PyBool_FromLong(net4_is_private(n->net_ip, bcast));
 }
 static PyObject *net_get_glob(PyObject *s, void *c) {
+    (void)c;
     FastIPv4NetObject *n = (FastIPv4NetObject *)s;
     uint32_t bcast = n->net_ip | (~n->netmask);
-    return PyBool_FromLong(addr_is_global_u32(n->net_ip) && addr_is_global_u32(bcast));
+    int in_cgnat = ((n->net_ip & g_publicnet.mask) == g_publicnet.net) &&
+                   ((bcast & g_publicnet.mask) == g_publicnet.net);
+    return PyBool_FromLong(!in_cgnat && !net4_is_private(n->net_ip, bcast));
 }
 
 static PySequenceMethods net_as_sequence = {
@@ -844,125 +1056,7 @@ static PyTypeObject FastIPv4NetType = {
     .tp_getset = net_getset,
 };
 
-/* ---- Module Functions (mod_ip_address / mod_ip_network replaced by dual-stack IPv4+IPv6 in ipv6_lpm.inc) ---- */
-
-static PyObject *mod_summarize_range(PyObject *self, PyObject *args) {
-    PyObject *first_obj = NULL, *last_obj = NULL;
-    if (!PyArg_ParseTuple(args, "OO:summarize_address_range", &first_obj, &last_obj)) return NULL;
-    uint32_t first = 0U, last = 0U;
-    if (coerce_addr_u32(first_obj, &first) != 0) return NULL;
-    if (coerce_addr_u32(last_obj, &last) != 0) return NULL;
-    if (first > last) {
-        PyErr_Format(PyExc_ValueError, "%R must be <= %R", first_obj, last_obj);
-        return NULL;
-    }
-    PyObject *out = PyList_New(0);
-    if (!out) return NULL;
-    uint64_t cur = (uint64_t)first;
-    uint64_t end = (uint64_t)last;
-    while (cur <= end) {
-        int tz = (cur == 0ULL) ? 32 : (int)ctz_u32_nonzero((uint32_t)cur);
-        uint64_t rem = end - cur + 1ULL;
-        int nbits = 0;
-        while ((nbits < tz) && ((1ULL << (nbits + 1)) <= rem)) {
-            nbits++;
-        }
-        uint8_t plen = (uint8_t)(32 - nbits);
-        uint32_t mask = mask_from_prefix(plen);
-        PyObject *net = make_net_obj((uint32_t)cur, mask, plen);
-        if (!net || PyList_Append(out, net) < 0) {
-            Py_XDECREF(net); Py_DECREF(out);
-            return NULL;
-        }
-        Py_DECREF(net);
-        cur += (1ULL << nbits);
-    }
-    return out;
-}
-
-typedef struct {
-    uint32_t net;
-    uint8_t plen;
-} NetItem;
-
-static int cmp_net_item(const void *pa, const void *pb) {
-    const NetItem *a = (const NetItem *)pa;
-    const NetItem *b = (const NetItem *)pb;
-    if (a->net != b->net) return (a->net < b->net) ? -1 : 1;
-    if (a->plen != b->plen) return (a->plen < b->plen) ? -1 : 1;
-    return 0;
-}
-
-static PyObject *mod_collapse_addresses(PyObject *self, PyObject *seq) {
-    PyObject *it = PyObject_GetIter(seq);
-    if (!it) return NULL;
-    Py_ssize_t cap = 16, n = 0;
-    NetItem *arr = (NetItem *)PyMem_Malloc((size_t)cap * sizeof(NetItem));
-    if (!arr) { Py_DECREF(it); return PyErr_NoMemory(); }
-    PyObject *item = NULL;
-    while ((item = PyIter_Next(it)) != NULL) {
-        uint32_t net_ip = 0U, mask = 0U;
-        uint8_t plen = 32;
-        if (parse_network_obj(item, 1, &net_ip, &mask, &plen) != 0) {
-            Py_DECREF(item); Py_DECREF(it); PyMem_Free(arr);
-            return NULL;
-        }
-        Py_DECREF(item);
-        if (n == cap) {
-            cap *= 2;
-            NetItem *nbuf = (NetItem *)PyMem_Realloc(arr, (size_t)cap * sizeof(NetItem));
-            if (!nbuf) { Py_DECREF(it); PyMem_Free(arr); return PyErr_NoMemory(); }
-            arr = nbuf;
-        }
-        arr[n].net = net_ip;
-        arr[n].plen = plen;
-        n++;
-    }
-    Py_DECREF(it);
-    if (PyErr_Occurred()) { PyMem_Free(arr); return NULL; }
-    if (n == 0) {
-        PyMem_Free(arr);
-        return PyList_New(0);
-    }
-    qsort(arr, (size_t)n, sizeof(NetItem), cmp_net_item);
-    /* Filter out duplicates and networks already contained by a broader preceding net, then stack-merge siblings */
-    NetItem *stk = (NetItem *)PyMem_Malloc((size_t)n * sizeof(NetItem));
-    if (!stk) { PyMem_Free(arr); return PyErr_NoMemory(); }
-    Py_ssize_t top = 0;
-    for (Py_ssize_t i = 0; i < n; i++) {
-        NetItem cur = arr[i];
-        if (top > 0) {
-            NetItem prev = stk[top - 1];
-            uint32_t pmask = mask_from_prefix(prev.plen);
-            if ((cur.net & pmask) == prev.net && cur.plen >= prev.plen) {
-                continue;
-            }
-        }
-        stk[top++] = cur;
-        while (top >= 2) {
-            NetItem b = stk[top - 1];
-            NetItem a = stk[top - 2];
-            if (a.plen != b.plen || a.plen == 0) break;
-            uint32_t bit = 1U << (32 - a.plen);
-            if ((a.net ^ bit) == b.net && (a.net & bit) == 0U) {
-                stk[top - 2].plen = (uint8_t)(a.plen - 1);
-                top--;
-            } else {
-                break;
-            }
-        }
-    }
-    PyObject *out = PyList_New(top);
-    if (!out) { PyMem_Free(arr); PyMem_Free(stk); return NULL; }
-    for (Py_ssize_t i = 0; i < top; i++) {
-        PyObject *no = make_net_obj(stk[i].net, mask_from_prefix(stk[i].plen), stk[i].plen);
-        if (!no) { Py_DECREF(out); PyMem_Free(arr); PyMem_Free(stk); return NULL; }
-        PyList_SET_ITEM(out, i, no);
-    }
-    PyMem_Free(arr);
-    PyMem_Free(stk);
-    return out;
-}
+/* ---- Module Functions (dual-stack IPv4+IPv6 summarize/collapse & ip_address/ip_network placed after ipv6_lpm.inc) ---- */
 
 static PyObject *mod_is_ipv4_address(PyObject *self, PyObject *arg) {
     if (!PyUnicode_Check(arg)) Py_RETURN_FALSE;
@@ -975,17 +1069,28 @@ static PyObject *mod_is_ipv4_address(PyObject *self, PyObject *arg) {
 }
 
 static PyObject *mod_dotted_netmask(PyObject *self, PyObject *arg) {
+    (void)self;
     long bits = 0;
     if (PyLong_Check(arg)) {
         bits = PyLong_AsLong(arg);
+        if (bits == -1 && PyErr_Occurred()) {
+            PyErr_Clear();
+            PyErr_SetString(PyExc_ValueError, "Netmask bits must be 0..32");
+            return NULL;
+        }
     } else if (PyUnicode_Check(arg)) {
         Py_ssize_t len = 0;
         const char *s = PyUnicode_AsUTF8AndSize(arg, &len);
-        if (!s) return NULL;
-        if (len <= 0 || len > 3) { PyErr_SetString(PyExc_ValueError, "Invalid netmask bits"); return NULL; }
+        if (!s) {
+            PyErr_Clear();
+            PyErr_SetString(PyExc_ValueError, "Invalid netmask bits");
+            return NULL;
+        }
+        if (len <= 0) { PyErr_SetString(PyExc_ValueError, "Invalid netmask bits"); return NULL; }
         for (Py_ssize_t i = 0; i < len; i++) {
             if (s[i] < '0' || s[i] > '9') { PyErr_SetString(PyExc_ValueError, "Invalid netmask bits"); return NULL; }
             bits = bits * 10 + (s[i] - '0');
+            if (bits > 32) { PyErr_SetString(PyExc_ValueError, "Netmask bits must be 0..32"); return NULL; }
         }
     } else {
         bits = PyLong_AsLong(arg);
@@ -1002,13 +1107,15 @@ static PyObject *mod_dotted_netmask(PyObject *self, PyObject *arg) {
 }
 
 static PyObject *mod_address_in_network(PyObject *self, PyObject *args) {
+    (void)self;
     PyObject *ip_obj = NULL, *net_obj = NULL;
     if (!PyArg_ParseTuple(args, "OO:address_in_network", &ip_obj, &net_obj)) return NULL;
     uint32_t ip = 0U;
     if (!PyUnicode_Check(ip_obj)) Py_RETURN_FALSE;
     Py_ssize_t ilen = 0;
     const char *is = PyUnicode_AsUTF8AndSize(ip_obj, &ilen);
-    if (!is || parse_ipv4_ascii(is, ilen, &ip) != 0) Py_RETURN_FALSE;
+    if (!is) { PyErr_Clear(); Py_RETURN_FALSE; }
+    if (parse_ipv4_ascii(is, ilen, &ip) != 0) Py_RETURN_FALSE;
     uint32_t net_ip = 0U, mask = 0U;
     uint8_t plen = 32;
     if (parse_network_obj(net_obj, 0, &net_ip, &mask, &plen) != 0) {
@@ -1019,6 +1126,7 @@ static PyObject *mod_address_in_network(PyObject *self, PyObject *args) {
 }
 
 static PyObject *mod_is_valid_cidr(PyObject *self, PyObject *arg) {
+    (void)self;
     if (!PyUnicode_Check(arg)) Py_RETURN_FALSE;
     Py_ssize_t len = 0;
     const char *s = PyUnicode_AsUTF8AndSize(arg, &len);
@@ -1040,6 +1148,7 @@ static PyObject *mod_is_valid_cidr(PyObject *self, PyObject *arg) {
 }
 
 static PyObject *mod_batch_is_private(PyObject *self, PyObject *seq) {
+    (void)self;
     PyObject *fast = PySequence_Fast(seq, "Expected sequence");
     if (!fast) return NULL;
     Py_ssize_t n = PySequence_Fast_GET_SIZE(fast);
@@ -1053,7 +1162,9 @@ static PyObject *mod_batch_is_private(PyObject *self, PyObject *seq) {
         if (PyUnicode_Check(item)) {
             Py_ssize_t len = 0;
             const char *s = PyUnicode_AsUTF8AndSize(item, &len);
-            if (s && parse_ipv4_ascii(s, len, &ip) == 0) {
+            if (!s) {
+                PyErr_Clear();
+            } else if (parse_ipv4_ascii(s, len, &ip) == 0) {
                 res = addr_is_private_u32(ip);
             }
         } else if (Py_IS_TYPE(item, &FastIPv4AddrType)) {
@@ -1098,6 +1209,7 @@ typedef struct {
     int32_t *fine_head;        /* 65536 entries for /17../32 (256 KB), NULL if n_fine==0 */
     FinePrefixRule *fine_rules;/* compact /17../32 rules (16 B each), NULL if n_fine==0 */
     Py_ssize_t n_fine;
+    PyObject *weakreflist;
 } FastPrefixTableObject;
 
 static PyTypeObject FastPrefixTableType;
@@ -1487,6 +1599,9 @@ static int ptable_clear(FastPrefixTableObject *self) {
 
 static void ptable_dealloc(FastPrefixTableObject *self) {
     PyObject_GC_UnTrack(self);
+    if (self->weakreflist != NULL) {
+        PyObject_ClearWeakRefs((PyObject *)self);
+    }
     ptable_clear_internal(self);
     Py_TYPE(self)->tp_free((PyObject *)self);
 }
@@ -1651,6 +1766,7 @@ static PyTypeObject FastPrefixTableType = {
     .tp_doc = "L2-cache-resident DIR-16-16 O(1) IPv4 Longest-Prefix-Match routing table",
     .tp_traverse = (traverseproc)ptable_traverse,
     .tp_clear = (inquiry)ptable_clear,
+    .tp_weaklistoffset = offsetof(FastPrefixTableObject, weakreflist),
     .tp_methods = ptable_methods,
     .tp_getset = ptable_getset,
     .tp_init = (initproc)ptable_init,
@@ -1667,6 +1783,11 @@ static PyObject *mod_lpm_batch(PyObject *self, PyObject *args) {
     if (!qfast) { Py_DECREF(cfast); return NULL; }
 
     Py_ssize_t nr = PySequence_Fast_GET_SIZE(cfast);
+    if (nr >= 0x7FFFFFFF) {
+        Py_DECREF(cfast); Py_DECREF(qfast);
+        PyErr_SetString(PyExc_OverflowError, "lpm_batch supports at most 2^31-1 rules");
+        return NULL;
+    }
     PyObject **citems = PySequence_Fast_ITEMS(cfast);
     RawPrefixRule *raw = (RawPrefixRule *)PyMem_Malloc((size_t)(nr > 0 ? nr : 1) * sizeof(RawPrefixRule));
     uint8_t *plens = (uint8_t *)PyMem_Malloc((size_t)(nr > 0 ? nr : 1) * sizeof(uint8_t));
@@ -1773,6 +1894,399 @@ static PyObject *mod_lpm_batch(PyObject *self, PyObject *args) {
 }
 
 #include "ipv6_lpm.inc"
+
+static inline uint8_t ctz_u64_nonzero(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint8_t)__builtin_ctzll(x);
+#else
+    uint8_t n = 0;
+    while ((x & 1ULL) == 0ULL) {
+        n++;
+        x >>= 1;
+    }
+    return n;
+#endif
+}
+
+static int extract_addr_for_summarize(PyObject *obj, int *out_ver, uint32_t *out_v4, U128 *out_v6) {
+    if (Py_IS_TYPE(obj, &FastIPv4AddrType)) {
+        *out_ver = 4;
+        *out_v4 = ((FastIPv4AddrObject *)obj)->ip;
+        return 0;
+    }
+    if (Py_IS_TYPE(obj, &FastIPv6AddrType)) {
+        *out_ver = 6;
+        *out_v6 = ((FastIPv6AddrObject *)obj)->ip;
+        return 0;
+    }
+    PyObject *ver = PyObject_GetAttrString(obj, "version");
+    if (ver) {
+        long v = PyLong_AsLong(ver);
+        Py_DECREF(ver);
+        if (!PyErr_Occurred() && !PyObject_HasAttrString(obj, "prefixlen")) {
+            if (v == 4 && coerce_addr_u32(obj, out_v4) == 0) {
+                *out_ver = 4;
+                return 0;
+            }
+            if (v == 6 && coerce_addr6_u128(obj, out_v6) == 0) {
+                *out_ver = 6;
+                return 0;
+            }
+        }
+    }
+    PyErr_Clear();
+    PyErr_Format(PyExc_TypeError, "first and last must be IP addresses, got %R", obj);
+    return -1;
+}
+
+static PyObject *mod_summarize_range(PyObject *self, PyObject *args) {
+    (void)self;
+    PyObject *first_obj = NULL, *last_obj = NULL;
+    if (!PyArg_ParseTuple(args, "OO:summarize_address_range", &first_obj, &last_obj)) return NULL;
+    int v1 = 0, v2 = 0;
+    uint32_t f4 = 0U, l4 = 0U;
+    U128 f6 = {0ULL, 0ULL}, l6 = {0ULL, 0ULL};
+    if (extract_addr_for_summarize(first_obj, &v1, &f4, &f6) != 0) return NULL;
+    if (extract_addr_for_summarize(last_obj, &v2, &l4, &l6) != 0) return NULL;
+    if (v1 != v2) {
+        PyErr_Format(PyExc_TypeError, "%R and %R are not of the same version", first_obj, last_obj);
+        return NULL;
+    }
+    PyObject *out = PyList_New(0);
+    if (!out) return NULL;
+    if (v1 == 4) {
+        if (f4 > l4) {
+            Py_DECREF(out);
+            PyErr_Format(PyExc_ValueError, "%R must be <= %R", first_obj, last_obj);
+            return NULL;
+        }
+        uint64_t cur = (uint64_t)f4;
+        uint64_t end = (uint64_t)l4;
+        while (cur <= end) {
+            int tz = (cur == 0ULL) ? 32 : (int)ctz_u32_nonzero((uint32_t)cur);
+            uint64_t rem = end - cur + 1ULL;
+            int nbits = 0;
+            while ((nbits < tz) && ((1ULL << (nbits + 1)) <= rem)) {
+                nbits++;
+            }
+            uint8_t plen = (uint8_t)(32 - nbits);
+            uint32_t mask = mask_from_prefix(plen);
+            PyObject *net = make_net_obj((uint32_t)cur, mask, plen);
+            if (!net || PyList_Append(out, net) < 0) {
+                Py_XDECREF(net); Py_DECREF(out);
+                return NULL;
+            }
+            Py_DECREF(net);
+            cur += (1ULL << nbits);
+        }
+        return out;
+    }
+    /* v1 == 6 */
+    if (u128_cmp(f6, l6) > 0) {
+        Py_DECREF(out);
+        PyErr_Format(PyExc_ValueError, "%R must be <= %R", first_obj, last_obj);
+        return NULL;
+    }
+    if (f6.hi == 0ULL && f6.lo == 0ULL && l6.hi == ~0ULL && l6.lo == ~0ULL) {
+        U128 z = {0ULL, 0ULL};
+        PyObject *net = make_net6_obj(z, z, 0);
+        if (!net || PyList_Append(out, net) < 0) {
+            Py_XDECREF(net); Py_DECREF(out);
+            return NULL;
+        }
+        Py_DECREF(net);
+        return out;
+    }
+    U128 cur = f6;
+    U128 end = l6;
+    for (;;) {
+        int tz;
+        if (cur.lo != 0ULL) {
+            tz = (int)ctz_u64_nonzero(cur.lo);
+        } else if (cur.hi != 0ULL) {
+            tz = 64 + (int)ctz_u64_nonzero(cur.hi);
+        } else {
+            tz = 128;
+        }
+        uint64_t borrow = (end.lo < cur.lo) ? 1ULL : 0ULL;
+        U128 diff = {end.hi - cur.hi - borrow, end.lo - cur.lo};
+        int nbits = 0;
+        U128 sub_used = {0ULL, 0ULL};
+        while (nbits < tz && nbits < 127) {
+            int next_b = nbits + 1;
+            U128 cand;
+            if (next_b < 64) {
+                cand.hi = 0ULL;
+                cand.lo = (1ULL << next_b) - 1ULL;
+            } else {
+                cand.hi = (1ULL << (next_b - 64)) - 1ULL;
+                cand.lo = ~0ULL;
+            }
+            if (u128_cmp(cand, diff) <= 0) {
+                nbits = next_b;
+                sub_used = cand;
+            } else {
+                break;
+            }
+        }
+        uint8_t plen = (uint8_t)(128 - nbits);
+        U128 mask = {g_v6_mask_hi[plen], g_v6_mask_lo[plen]};
+        PyObject *net = make_net6_obj(cur, mask, plen);
+        if (!net || PyList_Append(out, net) < 0) {
+            Py_XDECREF(net); Py_DECREF(out);
+            return NULL;
+        }
+        Py_DECREF(net);
+        if (u128_eq(sub_used, diff)) break;
+        if (nbits < 64) {
+            uint64_t add_lo = 1ULL << nbits;
+            uint64_t new_lo = cur.lo + add_lo;
+            uint64_t carry = (new_lo < cur.lo) ? 1ULL : 0ULL;
+            cur.lo = new_lo;
+            cur.hi += carry;
+        } else {
+            cur.hi += (1ULL << (nbits - 64));
+        }
+    }
+    return out;
+}
+
+typedef struct {
+    uint32_t net;
+    uint8_t plen;
+} NetItem;
+
+typedef struct {
+    U128 net;
+    uint8_t plen;
+} Net6Item;
+
+static int cmp_net_item(const void *pa, const void *pb) {
+    const NetItem *a = (const NetItem *)pa;
+    const NetItem *b = (const NetItem *)pb;
+    if (a->net != b->net) return (a->net < b->net) ? -1 : 1;
+    if (a->plen != b->plen) return (a->plen < b->plen) ? -1 : 1;
+    return 0;
+}
+
+static int cmp_net6_item(const void *pa, const void *pb) {
+    const Net6Item *a = (const Net6Item *)pa;
+    const Net6Item *b = (const Net6Item *)pb;
+    int c = u128_cmp(a->net, b->net);
+    if (c != 0) return c;
+    if (a->plen != b->plen) return (a->plen < b->plen) ? -1 : 1;
+    return 0;
+}
+
+static PyObject *mod_collapse_addresses(PyObject *self, PyObject *seq) {
+    (void)self;
+    PyObject *it = PyObject_GetIter(seq);
+    if (!it) return NULL;
+    Py_ssize_t cap = 16, n = 0;
+    int ver_mode = 0; /* 0 = undecided, 4 = IPv4, 6 = IPv6 */
+    NetItem *arr4 = NULL;
+    Net6Item *arr6 = NULL;
+    PyObject *item = NULL;
+    while ((item = PyIter_Next(it)) != NULL) {
+        int item_ver = 0;
+        uint32_t net4 = 0U, mask4 = 0U;
+        U128 net6 = {0ULL, 0ULL}, mask6 = {0ULL, 0ULL};
+        uint8_t plen = 0;
+
+        if (Py_IS_TYPE(item, &FastIPv4NetType)) {
+            item_ver = 4;
+            FastIPv4NetObject *fn4 = (FastIPv4NetObject *)item;
+            net4 = fn4->net_ip;
+            plen = fn4->prefixlen;
+        } else if (Py_IS_TYPE(item, &FastIPv4AddrType)) {
+            item_ver = 4;
+            net4 = ((FastIPv4AddrObject *)item)->ip;
+            plen = 32;
+        } else if (Py_IS_TYPE(item, &FastIPv6NetType)) {
+            item_ver = 6;
+            FastIPv6NetObject *fn6 = (FastIPv6NetObject *)item;
+            net6 = fn6->net;
+            plen = fn6->plen;
+        } else if (Py_IS_TYPE(item, &FastIPv6AddrType)) {
+            item_ver = 6;
+            net6 = ((FastIPv6AddrObject *)item)->ip;
+            plen = 128;
+        } else {
+            PyObject *vo = PyObject_GetAttrString(item, "version");
+            if (vo) {
+                long lv = PyLong_AsLong(vo);
+                Py_DECREF(vo);
+                if (!PyErr_Occurred() && lv == 4) {
+                    if (parse_network_obj(item, 1, &net4, &mask4, &plen) == 0) {
+                        item_ver = 4;
+                    } else {
+                        goto fail_item;
+                    }
+                } else if (!PyErr_Occurred() && lv == 6) {
+                    if (parse_network6_obj(item, 1, &net6, &mask6, &plen) == 0) {
+                        item_ver = 6;
+                    } else {
+                        goto fail_item;
+                    }
+                }
+            } else {
+                PyErr_Clear();
+            }
+            if (item_ver == 0) {
+                if (parse_network_obj(item, 1, &net4, &mask4, &plen) == 0) {
+                    item_ver = 4;
+                } else {
+                    goto fail_item;
+                }
+            }
+        }
+
+        if (ver_mode == 0) {
+            ver_mode = item_ver;
+            if (ver_mode == 4) {
+                arr4 = (NetItem *)PyMem_Malloc((size_t)cap * sizeof(NetItem));
+                if (!arr4) { PyErr_NoMemory(); goto fail_item; }
+            } else {
+                arr6 = (Net6Item *)PyMem_Malloc((size_t)cap * sizeof(Net6Item));
+                if (!arr6) { PyErr_NoMemory(); goto fail_item; }
+            }
+        } else if (ver_mode != item_ver) {
+            PyErr_Format(PyExc_TypeError, "%R is not of the same IP version", item);
+            goto fail_item;
+        }
+
+        Py_DECREF(item);
+        item = NULL;
+        if (n == cap) {
+            cap *= 2;
+            if (ver_mode == 4) {
+                NetItem *nb = (NetItem *)PyMem_Realloc(arr4, (size_t)cap * sizeof(NetItem));
+                if (!nb) { PyErr_NoMemory(); goto fail_loop; }
+                arr4 = nb;
+            } else {
+                Net6Item *nb = (Net6Item *)PyMem_Realloc(arr6, (size_t)cap * sizeof(Net6Item));
+                if (!nb) { PyErr_NoMemory(); goto fail_loop; }
+                arr6 = nb;
+            }
+        }
+        if (ver_mode == 4) {
+            arr4[n].net = net4;
+            arr4[n].plen = plen;
+        } else {
+            arr6[n].net = net6;
+            arr6[n].plen = plen;
+        }
+        n++;
+        continue;
+
+fail_item:
+        Py_DECREF(item);
+fail_loop:
+        Py_DECREF(it);
+        PyMem_Free(arr4);
+        PyMem_Free(arr6);
+        return NULL;
+    }
+    Py_DECREF(it);
+    if (PyErr_Occurred()) {
+        PyMem_Free(arr4);
+        PyMem_Free(arr6);
+        return NULL;
+    }
+    if (n == 0) {
+        PyMem_Free(arr4);
+        PyMem_Free(arr6);
+        return PyList_New(0);
+    }
+
+    if (ver_mode == 4) {
+        qsort(arr4, (size_t)n, sizeof(NetItem), cmp_net_item);
+        NetItem *stk = (NetItem *)PyMem_Malloc((size_t)n * sizeof(NetItem));
+        if (!stk) { PyMem_Free(arr4); return PyErr_NoMemory(); }
+        Py_ssize_t top = 0;
+        for (Py_ssize_t i = 0; i < n; i++) {
+            NetItem cur = arr4[i];
+            if (top > 0) {
+                NetItem prev = stk[top - 1];
+                uint32_t pmask = mask_from_prefix(prev.plen);
+                if ((cur.net & pmask) == prev.net && cur.plen >= prev.plen) {
+                    continue;
+                }
+            }
+            stk[top++] = cur;
+            while (top >= 2) {
+                NetItem b = stk[top - 1];
+                NetItem a = stk[top - 2];
+                if (a.plen != b.plen || a.plen == 0) break;
+                uint32_t bit = 1U << (32 - a.plen);
+                if ((a.net ^ bit) == b.net && (a.net & bit) == 0U) {
+                    stk[top - 2].plen = (uint8_t)(a.plen - 1);
+                    top--;
+                } else {
+                    break;
+                }
+            }
+        }
+        PyObject *out = PyList_New(top);
+        if (!out) { PyMem_Free(arr4); PyMem_Free(stk); return NULL; }
+        for (Py_ssize_t i = 0; i < top; i++) {
+            PyObject *no = make_net_obj(stk[i].net, mask_from_prefix(stk[i].plen), stk[i].plen);
+            if (!no) { Py_DECREF(out); PyMem_Free(arr4); PyMem_Free(stk); return NULL; }
+            PyList_SET_ITEM(out, i, no);
+        }
+        PyMem_Free(arr4);
+        PyMem_Free(stk);
+        return out;
+    }
+
+    /* ver_mode == 6 */
+    qsort(arr6, (size_t)n, sizeof(Net6Item), cmp_net6_item);
+    Net6Item *stk6 = (Net6Item *)PyMem_Malloc((size_t)n * sizeof(Net6Item));
+    if (!stk6) { PyMem_Free(arr6); return PyErr_NoMemory(); }
+    Py_ssize_t top6 = 0;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        Net6Item cur = arr6[i];
+        if (top6 > 0) {
+            Net6Item prev = stk6[top6 - 1];
+            if (cur.plen >= prev.plen &&
+                (cur.net.hi & g_v6_mask_hi[prev.plen]) == prev.net.hi &&
+                (cur.net.lo & g_v6_mask_lo[prev.plen]) == prev.net.lo) {
+                continue;
+            }
+        }
+        stk6[top6++] = cur;
+        while (top6 >= 2) {
+            Net6Item b = stk6[top6 - 1];
+            Net6Item a = stk6[top6 - 2];
+            if (a.plen != b.plen || a.plen == 0) break;
+            int bit_pos = 128 - (int)a.plen;
+            U128 bit = (bit_pos < 64)
+                ? (U128){0ULL, 1ULL << bit_pos}
+                : (U128){1ULL << (bit_pos - 64), 0ULL};
+            if ((a.net.hi ^ bit.hi) == b.net.hi &&
+                (a.net.lo ^ bit.lo) == b.net.lo &&
+                (a.net.hi & bit.hi) == 0ULL &&
+                (a.net.lo & bit.lo) == 0ULL) {
+                stk6[top6 - 2].plen = (uint8_t)(a.plen - 1);
+                top6--;
+            } else {
+                break;
+            }
+        }
+    }
+    PyObject *out6 = PyList_New(top6);
+    if (!out6) { PyMem_Free(arr6); PyMem_Free(stk6); return NULL; }
+    for (Py_ssize_t i = 0; i < top6; i++) {
+        uint8_t pl = stk6[i].plen;
+        U128 m6 = {g_v6_mask_hi[pl], g_v6_mask_lo[pl]};
+        PyObject *no = make_net6_obj(stk6[i].net, m6, pl);
+        if (!no) { Py_DECREF(out6); PyMem_Free(arr6); PyMem_Free(stk6); return NULL; }
+        PyList_SET_ITEM(out6, i, no);
+    }
+    PyMem_Free(arr6);
+    PyMem_Free(stk6);
+    return out6;
+}
 
 static PyMethodDef omega_methods[] = {
     {"ip_address", mod_ip_address_dual, METH_O, NULL},
