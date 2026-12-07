@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.3 - 2026-12-07
+
+- Fixed `SIGILL` (`Illegal instruction`) on pre-Haswell / baseline KVM x86_64 Linux CPUs (e.g., Intel Xeon E5-2680 v2) caused by runner GCC emitting `BMI1`/`BMI2`/`LZCNT` instructions (`shlx`, `andn`, `lzcnt`) into prebuilt Linux wheels; `setup.py` now pins `-march=x86-64 -mtune=generic` on Linux x86_64 so all prebuilt wheels run across every x86-64 host.
+- Added interactive zero-backend GitHub Pages portal (`docs/index.html`) and live Base Mainnet USDC x402 API hand (`fast_ipaddress_cidr_lpm_oracle_live`).
+
 ## 1.3.2 - 2026-12-07
 
 - Added independent `::ffff:100.64.0.1.is_global` import-time probe so Python `3.10.11`/`3.11.9` (`is_global = not is_private`) and Python `3.10.15+`/`3.11.10+`/`3.12+`/`3.13+`/`3.15+` (`is_global` delegates to `ipv4_mapped.is_global`) achieve **9/9 GitHub Actions CI green** across all 8 OS×Python builds plus live PyPI `pytricia`/`netaddr` SOTA head-to-head benchmarks.
