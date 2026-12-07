@@ -1,0 +1,33 @@
+{
+  "mission_id": "MAINLINE-M03-FAST-IPADDRESS-FUZZ",
+  "repo_url": "https://github.com/pjrpjr/fast-ipaddress-cext.git",
+  "updated_utc": "2026-12-07T06:45:00Z",
+  "model": "Gemini 4 Neon",
+  "tests_passed": 25,
+  "tests_total": 25,
+  "external_receipts_sha256": "e2d91c95521eb7f72f68a3cda56b0de39b4c05805c490c4a0d2702cc15b459ba",
+  "measured_metrics": {
+    "c_compile_flags": "gcc -O3 -Wall -Werror -shared -fPIC",
+    "c_compile_warnings": 0,
+    "differential_parity_divergence": 0,
+    "seeded_fuzz_mutations": 1200,
+    "bench_vs_stdlib_speedup_x": 23.53,
+    "bench_ipv4_lpm_5k_batch_m_lookups_per_sec": 21.27,
+    "bench_ipv4_lpm_5k_batch_speedup_vs_stdlib_x": 112.7,
+    "bench_ipv6_addr_2k_speedup_vs_stdlib_x": 46.23,
+    "bench_ipv6_lpm_5k_batch_m_lookups_per_sec": 5.27,
+    "bench_ipv6_lpm_5k_batch_speedup_vs_stdlib_x": 76.92,
+    "adversarial_ipv4_parse_ops_per_sec": 1411096,
+    "adversarial_ipv4_parse_speedup_x": 26.95,
+    "adversarial_ipv6_zone_parse_ops_per_sec": 906083,
+    "adversarial_ipv6_zone_parse_speedup_x": 35.89,
+    "adversarial_malformed_reject_ops_per_sec": 1095679,
+    "adversarial_malformed_reject_speedup_x": 12.84,
+    "refcount_delta_sentinel": 0,
+    "cyclic_gc_reclaimed": true,
+    "tracemalloc_net_bytes_3k_iters": 712,
+    "has_gettotalrefcount": false
+  },
+  "verdict": "PASS_VERIFIED",
+  "next_wave_action": "Run CI matrix across Python 3.10-3.13 + --with-pydebug CPython build to exercise sys.gettotalrefcount() and cross-platform wheel builds."
+}

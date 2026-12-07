@@ -53,13 +53,13 @@ __all__ = [
 ]
 
 
-def collapse_addresses(addresses: Iterable[Any]) -> Iterator[IPv4Network]:
-    """Collapse a sequence of IPv4Network objects, matching stdlib ipaddress iterator semantics."""
+def collapse_addresses(addresses: Iterable[Any]) -> Iterator[IPv4Network | IPv6Network]:
+    """Collapse a sequence of IPv4Network or IPv6Network objects, matching stdlib ipaddress semantics."""
     return iter(_collapse_addresses(addresses))
 
 
-def summarize_address_range(first: Any, last: Any) -> Iterator[IPv4Network]:
-    """Summarize an IPv4 address range into minimal CIDR blocks, matching stdlib ipaddress."""
+def summarize_address_range(first: Any, last: Any) -> Iterator[IPv4Network | IPv6Network]:
+    """Summarize an IPv4 or IPv6 address range into minimal CIDR blocks, matching stdlib ipaddress."""
     return iter(_summarize_address_range(first, last))
 
 
